@@ -1,3 +1,4 @@
+import proj4 from "proj4";
 import { assert, test } from "vitest";
 import type {
   AddGridOptions,
@@ -49,6 +50,7 @@ function createFakeMap(
   const sources = new Map<string, FakeSource>();
   const layers = new Map<string, Record<string, unknown>>();
   const moveEndListeners = new Set<() => void>();
+  const zoomEndListeners = new Set<() => void>();
   const contextRestoredListeners = new Set<() => void>();
   const contextLostListeners = new Set<() => void>();
   const log: string[] = [];
@@ -105,6 +107,8 @@ function createFakeMap(
         contextRestoredListeners.add(listener);
       } else if (type === "webglcontextlost") {
         contextLostListeners.add(listener);
+      } else if (type === "zoomend") {
+        zoomEndListeners.add(listener);
       } else {
         moveEndListeners.add(listener);
       }
@@ -114,6 +118,8 @@ function createFakeMap(
         contextRestoredListeners.delete(listener);
       } else if (type === "webglcontextlost") {
         contextLostListeners.delete(listener);
+      } else if (type === "zoomend") {
+        zoomEndListeners.delete(listener);
       } else {
         moveEndListeners.delete(listener);
       }
@@ -144,12 +150,19 @@ function createFakeMap(
     layers,
     log,
     moveEndListeners,
+    zoomEndListeners,
     contextRestoredListeners,
     contextLostListeners,
     fireLoad: () => loadListener?.(),
     moveTo(next: BBox) {
       bounds = next;
       for (const listener of [...moveEndListeners]) {
+        listener();
+      }
+    },
+    zoomTo(next: number) {
+      options.zoom = next;
+      for (const listener of [...zoomEndListeners]) {
         listener();
       }
     },
@@ -297,6 +310,29 @@ function dataOf(fake: ReturnType<typeof createFakeMap>, id = "bboxgrid"): LineFe
     throw new Error(`no source ${id}`);
   }
   return source.data;
+}
+
+/** Wait for asynchronous custom-layer mesh uploads. */
+async function waitForBufferUploads(uploads: number[][], expectedCount: number): Promise<void> {
+  for (let attempt = 0; attempt < 2_000 && uploads.length < expectedCount; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  assert.ok(
+    uploads.length >= expectedCount,
+    `expected at least ${expectedCount} WebGL buffer uploads`,
+  );
+}
+
+async function waitForLogEntries(
+  log: string[],
+  entry: string,
+  expectedCount: number,
+): Promise<void> {
+  for (let attempt = 0; attempt < 2_000; attempt += 1) {
+    if (log.filter((value) => value === entry).length >= expectedCount) return;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  assert.fail(`expected at least ${expectedCount} "${entry}" log entries`);
 }
 
 /** Create a protocol registry that records handlers for test tile requests. */
@@ -635,7 +671,9 @@ test("shader bbox grid renders with a custom WebGL layer", () => {
   assert.equal(webgl.bufferUploads[0].length % 13, 0);
   assert.ok(webgl.bufferUploads[0].every(Number.isFinite));
   assert.equal(fake.contextRestoredListeners.size, 1);
-  handle.update({ lineWidth: 2 });
+  handle.update({ lineColor: "#f00", lineWidth: 2 });
+  layer.render(webgl.context, new Array(16).fill(0));
+  assert.deepEqual(webgl.uniform4Values.get("u_color"), [1, 0, 0, 1]);
   assert.ok(fake.log.includes("triggerRepaint"));
   handle.remove();
   assert.equal(fake.layers.has("bboxgrid"), false);
@@ -878,7 +916,7 @@ test("shader projected grids support EPSG:3857 and arbitrary projected CRSs", ()
   globeGrid.remove();
 });
 
-test("tile-snapped shader edges match nearest-neighbour tile-pixel cell changes", () => {
+test("tile-snapped shader edges match nearest-neighbour tile-pixel cell changes", async () => {
   const mapOptions = {
     projection: "mercator",
     zoom: 10,
@@ -892,8 +930,8 @@ test("tile-snapped shader edges match nearest-neighbour tile-pixel cell changes"
       -10_018_754.171394622,
     ],
     shape: [4, 4],
-    zoom: 1,
-    tileSize: 2,
+    zoom: 0,
+    tileSize: 4,
     resampling: "nearest",
   });
   assert.equal(handle.renderer, "webgl");
@@ -905,7 +943,9 @@ test("tile-snapped shader edges match nearest-neighbour tile-pixel cell changes"
   };
   const webgl = createFakeWebGLContext();
   layer.onAdd(fake.map, webgl.context);
-  const initial = webgl.bufferUploads[0];
+  assert.equal(webgl.bufferUploads.length, 1, "mesh tracing yields before its first update");
+  await waitForBufferUploads(webgl.bufferUploads, 2);
+  const initial = webgl.bufferUploads[1];
   assert.equal(initial.length % 66, 0);
 
   const endpoints = new Set<string>();
@@ -936,8 +976,8 @@ test("tile-snapped shader edges match nearest-neighbour tile-pixel cell changes"
       -10_018_754.171394622,
     ],
     shape: [4, 4],
-    zoom: 1,
-    tileSize: 2,
+    zoom: 0,
+    tileSize: 4,
   });
   const globeLayer = globe.layers.get("bboxgrid");
   if (!globeLayer) throw new Error("custom globe tile-snapped layer missing");
@@ -946,12 +986,16 @@ test("tile-snapped shader edges match nearest-neighbour tile-pixel cell changes"
     globe.map,
     globeWebgl.context,
   );
-  assert.deepEqual(globeWebgl.bufferUploads[0], initial);
+  await waitForBufferUploads(globeWebgl.bufferUploads, 2);
+  assert.deepEqual(globeWebgl.bufferUploads[1], initial);
 
-  mapOptions.zoom = 14;
-  assert.deepEqual(webgl.bufferUploads[0], initial);
-  mapOptions.zoom = 18;
-  assert.deepEqual(webgl.bufferUploads[0], initial);
+  let repaintCount = fake.log.filter((entry) => entry === "triggerRepaint").length;
+  fake.zoomTo(14);
+  await waitForLogEntries(fake.log, "triggerRepaint", ++repaintCount);
+  assert.equal(webgl.bufferUploads.length, 2, "cached geometry avoids redundant GPU uploads");
+  fake.zoomTo(18);
+  await waitForLogEntries(fake.log, "triggerRepaint", ++repaintCount);
+  assert.equal(webgl.bufferUploads.length, 2, "cached geometry remains unchanged at other zooms");
   handle.remove();
   layer.onRemove(fake.map, webgl.context);
   globeHandle.remove();
@@ -961,7 +1005,162 @@ test("tile-snapped shader edges match nearest-neighbour tile-pixel cell changes"
   );
 });
 
-test("tile-snapped shader respects cropped transforms and awkward affine origins", () => {
+test("tile-snapped interpolation preserves exact projected pixel classifications", async () => {
+  const worldSize = 40_075_016.68557849;
+  const halfWorld = worldSize / 2;
+  const tileSize = 64;
+  const zoom = 16;
+  const affine: [number, number, number, number, number, number] = [
+    499_999.3, 20, 0, 5_500_001.2, 0, -20,
+  ];
+  const shape: [number, number] = [64, 64];
+  const toMercator = proj4("EPSG:32630", "EPSG:3857");
+  const toChart = proj4("EPSG:3857", "EPSG:32630");
+  const center: [number, number] = [
+    affine[0] + (shape[1] * affine[1]) / 2,
+    affine[3] + (shape[0] * affine[5]) / 2,
+  ];
+  const [longitude, latitude] = proj4("EPSG:32630", "EPSG:4326").forward(center);
+  const fake = createFakeMap({
+    zoom: 10,
+    bounds: [longitude - 0.001, latitude - 0.001, longitude + 0.001, latitude + 0.001],
+  });
+  const handle = addShaderTileSnappedGrid(fake.map, {
+    crs: "EPSG:32630",
+    affine_transform: affine,
+    shape,
+    zoom,
+    tileSize,
+    minZoom: 0,
+    maxTiles: 1,
+  });
+  const rawLayer = fake.layers.get("bboxgrid");
+  if (!rawLayer) throw new Error("custom projected tile-snapped layer missing");
+  const webgl = createFakeWebGLContext();
+  (rawLayer as unknown as { onAdd(map: unknown, gl: unknown): void }).onAdd(
+    fake.map,
+    webgl.context,
+  );
+  await waitForBufferUploads(webgl.bufferUploads, 2);
+
+  const mercatorBounds = [
+    Number.POSITIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ];
+  const sourcePoint = (column: number, row: number): [number, number] => [
+    affine[0] + column * affine[1] + row * affine[2],
+    affine[3] + column * affine[4] + row * affine[5],
+  ];
+  for (let edge = 0; edge < 4; edge += 1) {
+    for (let step = 0; step <= 32; step += 1) {
+      const fraction = step / 32;
+      const [column, row] =
+        edge === 0
+          ? [shape[1] * fraction, 0]
+          : edge === 1
+            ? [shape[1], shape[0] * fraction]
+            : edge === 2
+              ? [shape[1] * (1 - fraction), shape[0]]
+              : [0, shape[0] * (1 - fraction)];
+      const point = toMercator.forward(sourcePoint(column, row));
+      mercatorBounds[0] = Math.min(mercatorBounds[0], point[0]);
+      mercatorBounds[1] = Math.min(mercatorBounds[1], point[1]);
+      mercatorBounds[2] = Math.max(mercatorBounds[2], point[0]);
+      mercatorBounds[3] = Math.max(mercatorBounds[3], point[1]);
+    }
+  }
+  const anchorX = (mercatorBounds[0] + mercatorBounds[2] + worldSize) / (2 * worldSize);
+  const anchorY = (worldSize - mercatorBounds[1] - mercatorBounds[3]) / (2 * worldSize);
+  const tileWorldPixels = tileSize * 2 ** zoom;
+  const centerMercator = toMercator.forward(center);
+  const tileX = Math.floor(
+    (((centerMercator[0] + halfWorld) / worldSize) * tileWorldPixels) / tileSize,
+  );
+  const tileY = Math.floor(
+    (((halfWorld - centerMercator[1]) / worldSize) * tileWorldPixels) / tileSize,
+  );
+  const cells: number[][] = [];
+  for (let row = 0; row <= tileSize; row += 1) {
+    cells[row] = [];
+    for (let column = 0; column <= tileSize; column += 1) {
+      const globalX = tileX * tileSize + column;
+      const globalY = tileY * tileSize + row;
+      const mercatorPoint: [number, number] = [
+        ((globalX + 0.5) / tileWorldPixels) * worldSize - halfWorld,
+        halfWorld - ((globalY + 0.5) / tileWorldPixels) * worldSize,
+      ];
+      const [x, y] = toChart.forward(mercatorPoint);
+      const cellColumn = Math.floor((x - affine[0]) / affine[1]);
+      const cellRow = Math.floor((y - affine[3]) / affine[5]);
+      cells[row][column] =
+        cellColumn >= 0 && cellColumn < shape[1] && cellRow >= 0 && cellRow < shape[0]
+          ? cellRow * shape[1] + cellColumn
+          : -1;
+    }
+  }
+  const expected = new Set<string>();
+  for (let row = 0; row < tileSize; row += 1) {
+    for (let edgeX = 1; edgeX <= tileSize; edgeX += 1) {
+      if (
+        cells[row][edgeX - 1] >= 0 &&
+        cells[row][edgeX] >= 0 &&
+        cells[row][edgeX - 1] !== cells[row][edgeX]
+      ) {
+        expected.add(`v:${edgeX}:${row}`);
+      }
+    }
+    for (let column = 0; column < tileSize; column += 1) {
+      if (
+        cells[row][column] >= 0 &&
+        cells[row + 1][column] >= 0 &&
+        cells[row][column] !== cells[row + 1][column]
+      ) {
+        expected.add(`h:${column}:${row + 1}`);
+      }
+    }
+  }
+  const actual = new Set<string>();
+  const vertices = webgl.bufferUploads[1];
+  const appendActual = (startX: number, startY: number, endX: number, endY: number): void => {
+    if (Math.abs(startX - endX) < 1e-3) {
+      const x = Math.round((startX + endX) / 2);
+      for (
+        let y = Math.round(Math.min(startY, endY));
+        y < Math.round(Math.max(startY, endY));
+        y += 1
+      ) {
+        actual.add(`v:${x}:${y}`);
+      }
+    } else {
+      const y = Math.round((startY + endY) / 2);
+      for (
+        let x = Math.round(Math.min(startX, endX));
+        x < Math.round(Math.max(startX, endX));
+        x += 1
+      ) {
+        actual.add(`h:${x}:${y}`);
+      }
+    }
+  };
+  for (let offset = 0; offset < vertices.length; offset += 66) {
+    appendActual(
+      (vertices[offset] + anchorX) * tileWorldPixels - tileX * tileSize,
+      (vertices[offset + 1] + anchorY) * tileWorldPixels - tileY * tileSize,
+      (vertices[offset + 22] + anchorX) * tileWorldPixels - tileX * tileSize,
+      (vertices[offset + 23] + anchorY) * tileWorldPixels - tileY * tileSize,
+    );
+  }
+  assert.deepEqual(actual, expected);
+  handle.remove();
+  (rawLayer as unknown as { onRemove(map: unknown, gl: unknown): void }).onRemove(
+    fake.map,
+    webgl.context,
+  );
+});
+
+test("tile-snapped shader respects cropped transforms and awkward affine origins", async () => {
   const fake = createFakeMap({ bounds: [-180, -85, 180, 85] });
   const handle = addShaderTileSnappedGrid(fake.map, {
     crs: "EPSG:3857",
@@ -984,11 +1183,73 @@ test("tile-snapped shader respects cropped transforms and awkward affine origins
     fake.map,
     webgl.context,
   );
-  assert.equal(webgl.bufferUploads[0].length, 2 * 6 * 11);
+  await waitForBufferUploads(webgl.bufferUploads, 2);
+  assert.equal(webgl.bufferUploads[1].length, 2 * 6 * 11);
   handle.remove();
   (rawLayer as unknown as { onRemove(map: unknown, gl: unknown): void }).onRemove(
     fake.map,
     webgl.context,
+  );
+});
+
+test("tile-snapped shader gates generation below minZoom and caps visible tile work", async () => {
+  const lowerZoom = createFakeMap({
+    zoom: 4,
+    bounds: [-180, -85, 180, 85],
+  });
+  const gateHandle = addShaderTileSnappedGrid(lowerZoom.map, {
+    crs: "EPSG:3857",
+    affine_transform: [
+      -20_037_508.342789244, 2_504_688.542786156, 0, 20_037_508.342789244, 0, -2_504_688.542786156,
+    ],
+    shape: [16, 16],
+    zoom: 0,
+    tileSize: 4,
+  });
+  const gateLayer = lowerZoom.layers.get("bboxgrid");
+  if (!gateLayer) throw new Error("custom gated tile-snapped layer missing");
+  const gateWebgl = createFakeWebGLContext();
+  (gateLayer as unknown as { onAdd(map: unknown, gl: unknown): void }).onAdd(
+    lowerZoom.map,
+    gateWebgl.context,
+  );
+  await waitForBufferUploads(gateWebgl.bufferUploads, 2);
+  assert.equal(gateWebgl.bufferUploads[1].length, 0);
+  lowerZoom.zoomTo(5);
+  await waitForBufferUploads(gateWebgl.bufferUploads, 3);
+  assert.ok(gateWebgl.bufferUploads[2].length > 0);
+  gateHandle.remove();
+  (gateLayer as unknown as { onRemove(map: unknown, gl: unknown): void }).onRemove(
+    lowerZoom.map,
+    gateWebgl.context,
+  );
+
+  const capped = createFakeMap({ zoom: 5, bounds: [-180, -85, 180, 85] });
+  const capHandle = addShaderTileSnappedGrid(capped.map, {
+    crs: "EPSG:3857",
+    affine_transform: [
+      -20_037_508.342789244, 2_504_688.542786156, 0, 20_037_508.342789244, 0, -2_504_688.542786156,
+    ],
+    shape: [16, 16],
+    zoom: 2,
+    tileSize: 4,
+    minZoom: 0,
+    maxTiles: 1,
+  });
+  const capLayer = capped.layers.get("bboxgrid");
+  if (!capLayer) throw new Error("custom capped tile-snapped layer missing");
+  const capWebgl = createFakeWebGLContext();
+  (capLayer as unknown as { onAdd(map: unknown, gl: unknown): void }).onAdd(
+    capped.map,
+    capWebgl.context,
+  );
+  await waitForBufferUploads(capWebgl.bufferUploads, 2);
+  assert.ok(capWebgl.bufferUploads[1].length > 0);
+  assert.ok(capWebgl.bufferUploads[1].length <= 8 * 6 * 11);
+  capHandle.remove();
+  (capLayer as unknown as { onRemove(map: unknown, gl: unknown): void }).onRemove(
+    capped.map,
+    capWebgl.context,
   );
 });
 

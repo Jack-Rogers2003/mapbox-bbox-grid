@@ -56,6 +56,8 @@ interface GridResponse {
   error?: string;
 }
 
+const MAX_CACHED_PROJECTED_GRID_GENERATORS = 32;
+
 /** Whether an inbound message has the grid request shape. */
 function isGridRequest(value: unknown): value is GridRequest {
   return (
@@ -91,6 +93,15 @@ export function installProjectedGridWorker(scope: ProjectedGridWorkerScope): voi
       let generator = generators.get(key);
       if (!generator) {
         generator = createProjectedGridFromBoundsFactory(request.bounds, request.options);
+        generators.set(key, generator);
+        if (generators.size > MAX_CACHED_PROJECTED_GRID_GENERATORS) {
+          const leastRecentlyUsed = generators.keys().next().value;
+          if (leastRecentlyUsed !== undefined) {
+            generators.delete(leastRecentlyUsed);
+          }
+        }
+      } else {
+        generators.delete(key);
         generators.set(key, generator);
       }
       const data = request.view

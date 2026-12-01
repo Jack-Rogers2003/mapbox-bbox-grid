@@ -213,9 +213,15 @@ export interface MapLike {
   /** Run a listener once, when the map first loads. */
   once(type: "load", listener: () => void): unknown;
   /** Listen for map movement or WebGL context lifecycle events. */
-  on(type: "moveend" | "webglcontextlost" | "webglcontextrestored", listener: () => void): unknown;
+  on(
+    type: "moveend" | "zoomend" | "webglcontextlost" | "webglcontextrestored",
+    listener: () => void,
+  ): unknown;
   /** Stop listening for map movement or WebGL context lifecycle events. */
-  off(type: "moveend" | "webglcontextlost" | "webglcontextrestored", listener: () => void): unknown;
+  off(
+    type: "moveend" | "zoomend" | "webglcontextlost" | "webglcontextrestored",
+    listener: () => void,
+  ): unknown;
   /** Current visible bounds. */
   getBounds(): MapBoundsLike;
   /** Project a geographic coordinate to screen pixels. */
