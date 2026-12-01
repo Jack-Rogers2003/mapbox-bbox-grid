@@ -54,11 +54,13 @@ export type {
   ShaderGridStyleUpdate,
   ShaderProjectedGridOptions,
   ShaderTilePixelGridOptions,
+  ShaderTileSnappedGridOptions,
 } from "./map/shader-grid";
 export {
   addShaderBBoxGrid,
   addShaderProjectedGrid,
   addShaderTilePixelGrid,
+  addShaderTileSnappedGrid,
 } from "./map/shader-grid";
 export type {
   AddGridOptions,

@@ -14,6 +14,7 @@ import {
   addShaderBBoxGrid,
   addShaderProjectedGrid,
   addShaderTilePixelGrid,
+  addShaderTileSnappedGrid,
   addTilePixelGrid,
   addVectorGridTileLayer,
   createBBoxGridTileGenerator,
@@ -804,6 +805,7 @@ test("shader projected grids support EPSG:3857 and arbitrary projected CRSs", ()
     crs: "EPSG:3857",
     resolution: 10_000,
   });
+
   assert.equal(shader.renderer, "webgl");
   assert.equal(mercator.layers.get("bboxgrid")?.type, "custom");
   shader.remove();
@@ -874,6 +876,141 @@ test("shader projected grids support EPSG:3857 and arbitrary projected CRSs", ()
   assert.equal(globeWebgl.drawVertexCounts()[0], globeWebgl.bufferUploads[0].length / 11);
   assert.equal(globeWebgl.uniform1Values.get("u_globe_clipping_active"), 1);
   globeGrid.remove();
+});
+
+test("tile-snapped shader edges match nearest-neighbour tile-pixel cell changes", () => {
+  const mapOptions = {
+    projection: "mercator",
+    zoom: 10,
+    bounds: [-180, -85, 180, 85] as BBox,
+  };
+  const fake = createFakeMap(mapOptions);
+  const handle = addShaderTileSnappedGrid(fake.map, {
+    crs: "EPSG:3857",
+    affine_transform: [
+      -20_037_508.342789244, 10_018_754.171394622, 0, 20_037_508.342789244, 0,
+      -10_018_754.171394622,
+    ],
+    shape: [4, 4],
+    zoom: 1,
+    tileSize: 2,
+    resampling: "nearest",
+  });
+  assert.equal(handle.renderer, "webgl");
+  const rawLayer = fake.layers.get("bboxgrid");
+  if (!rawLayer) throw new Error("custom tile-snapped shader layer missing");
+  const layer = rawLayer as unknown as {
+    onAdd(map: unknown, gl: unknown): void;
+    onRemove(map: unknown, gl: unknown): void;
+  };
+  const webgl = createFakeWebGLContext();
+  layer.onAdd(fake.map, webgl.context);
+  const initial = webgl.bufferUploads[0];
+  assert.equal(initial.length % 66, 0);
+
+  const endpoints = new Set<string>();
+  for (let offset = 0; offset < initial.length; offset += 66) {
+    const start = [initial[offset], initial[offset + 1]];
+    const end = [initial[offset + 22], initial[offset + 23]];
+    const ordered = [start, end].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    endpoints.add(
+      ordered
+        .flat()
+        .map((value) => value.toFixed(5))
+        .join(","),
+    );
+  }
+  const expected = new Set<string>();
+  for (let edge = 1; edge < 4; edge += 1) {
+    const position = edge / 4 - 0.5;
+    expected.add([position, -0.5, position, 0.5].map((value) => value.toFixed(5)).join(","));
+    expected.add([-0.5, position, 0.5, position].map((value) => value.toFixed(5)).join(","));
+  }
+  assert.deepEqual(endpoints, expected);
+
+  const globe = createFakeMap({ ...mapOptions, projection: "globe" });
+  const globeHandle = addShaderTileSnappedGrid(globe.map, {
+    crs: "EPSG:3857",
+    affine_transform: [
+      -20_037_508.342789244, 10_018_754.171394622, 0, 20_037_508.342789244, 0,
+      -10_018_754.171394622,
+    ],
+    shape: [4, 4],
+    zoom: 1,
+    tileSize: 2,
+  });
+  const globeLayer = globe.layers.get("bboxgrid");
+  if (!globeLayer) throw new Error("custom globe tile-snapped layer missing");
+  const globeWebgl = createFakeWebGLContext();
+  (globeLayer as unknown as { onAdd(map: unknown, gl: unknown): void }).onAdd(
+    globe.map,
+    globeWebgl.context,
+  );
+  assert.deepEqual(globeWebgl.bufferUploads[0], initial);
+
+  mapOptions.zoom = 14;
+  assert.deepEqual(webgl.bufferUploads[0], initial);
+  mapOptions.zoom = 18;
+  assert.deepEqual(webgl.bufferUploads[0], initial);
+  handle.remove();
+  layer.onRemove(fake.map, webgl.context);
+  globeHandle.remove();
+  (globeLayer as unknown as { onRemove(map: unknown, gl: unknown): void }).onRemove(
+    globe.map,
+    globeWebgl.context,
+  );
+});
+
+test("tile-snapped shader respects cropped transforms and awkward affine origins", () => {
+  const fake = createFakeMap({ bounds: [-180, -85, 180, 85] });
+  const handle = addShaderTileSnappedGrid(fake.map, {
+    crs: "EPSG:3857",
+    affine_transform: [
+      -15_028_131.0 + 7,
+      10_018_754.171394622,
+      0,
+      5_009_377.0 + 2,
+      0,
+      -10_018_754.171394622,
+    ],
+    shape: [2, 2],
+    zoom: 0,
+    tileSize: 4,
+  });
+  const rawLayer = fake.layers.get("bboxgrid");
+  if (!rawLayer) throw new Error("custom cropped tile-snapped layer missing");
+  const webgl = createFakeWebGLContext();
+  (rawLayer as unknown as { onAdd(map: unknown, gl: unknown): void }).onAdd(
+    fake.map,
+    webgl.context,
+  );
+  assert.equal(webgl.bufferUploads[0].length, 2 * 6 * 11);
+  handle.remove();
+  (rawLayer as unknown as { onRemove(map: unknown, gl: unknown): void }).onRemove(
+    fake.map,
+    webgl.context,
+  );
+});
+
+test("tile-snapped shader validates sampling inputs and map projection", () => {
+  const fake = createFakeMap({ projection: "globe", bounds: [-180, -85, 180, 85] });
+  const valid = {
+    crs: "EPSG:3857",
+    affine_transform: [0, 1, 0, 0, 0, -1] as const,
+    shape: [1, 1] as const,
+    zoom: 13,
+    tileSize: 1024,
+  };
+  const invalidResampling = Object.assign({}, valid, { resampling: "bilinear" });
+  assert.throws(
+    () => Reflect.apply(addShaderTileSnappedGrid, undefined, [fake.map, invalidResampling]),
+    GridError,
+  );
+  const unsupported = createFakeMap({ projection: "albers" });
+  assert.throws(() => addShaderTileSnappedGrid(unsupported.map, valid), GridError);
+  const handle = addShaderTileSnappedGrid(fake.map, valid);
+  assert.equal(handle.renderer, "webgl");
+  handle.remove();
 });
 
 test("on-demand bbox vector tiles return MVT and remove cleanly", async () => {

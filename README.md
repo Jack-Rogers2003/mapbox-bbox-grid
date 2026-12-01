@@ -180,6 +180,7 @@ import {
   addShaderBBoxGrid,
   addShaderProjectedGrid,
   addShaderTilePixelGrid,
+  addShaderTileSnappedGrid,
 } from "@jack_rogers/mapbox-bbox-grid";
 
 const shaderGrid = addShaderBBoxGrid(map, {
@@ -206,6 +207,15 @@ const tilePixelShaderGrid = addShaderTilePixelGrid(map, mercatorBounds, {
   zoom: 12,
   tileSize: 256,
 });
+
+const tileSnappedGrid = addShaderTileSnappedGrid(map, {
+  crs: chartCrs,
+  affine_transform: maskedTransform,
+  shape: [rows, columns],
+  zoom: 13,
+  tileSize: 1024,
+  resampling: "nearest",
+});
 ```
 
 Shader grids use a Mapbox/MapLibre custom layer and render directly on Mercator and globe
@@ -225,6 +235,10 @@ fallback. `maxLines` is opt-in and throws only when the projected WebGL mesh exc
 does not impose a default line cap. `addShaderTilePixelGrid` derives the Web Mercator pixel spacing
 and origin from `zoom` and `tileSize`. The shader handle can update `lineColor`, `lineWidth`,
 `lineOpacity`, `beforeId`, `minzoom`, `maxzoom` and `slot`.
+`addShaderTileSnappedGrid` derives chart-cell transitions from tile-pixel centres using the exact
+affine transform and nearest-neighbour resampling used to render the raster. Pass the rendered
+transform (including any crop), shape, fixed tile zoom and tile size; the map's current zoom is not
+used. Its geometry refreshes for the visible area on map movement and supports Mercator and globe.
 
 Shader styling is intentionally limited to solid `#rgb` or `#rrggbb` colors, positive line widths,
 and opacity from 0 to 1. It does not support Mapbox paint expressions, per-line feature properties,
