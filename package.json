@@ -54,6 +54,7 @@
     "lint": "biome check src tests scripts tsup.config.ts",
     "lint:fix": "biome check --write src tests scripts tsup.config.ts",
     "test": "vitest run",
+    "benchmark": "tsx scripts/perf-benchmark.ts",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
     "prepublishOnly": "pnpm check && pnpm build"
   },

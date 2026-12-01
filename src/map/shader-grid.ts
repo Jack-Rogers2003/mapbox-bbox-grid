@@ -131,6 +131,12 @@ export interface ShaderTileSnappedGridOptions extends ShaderGridStyleUpdate, Sha
   tileSize: number;
   /** Resampling method. Only nearest-neighbor is currently supported. */
   resampling?: "nearest";
+  /** Minimum map zoom at which mesh generation is enabled. Defaults to `5`. */
+  minZoom?: number;
+  /** Maximum number of visible tiles traced per build. Defaults to `120`. */
+  maxTiles?: number;
+  /** Maximum number of traced tiles retained in the LRU cache. Defaults to `240`. */
+  maxCachedTiles?: number;
 }
 
 interface ShaderResources {
@@ -606,18 +612,25 @@ function restoreGlState(gl: ShaderGl, state: ReturnType<typeof captureGlState>):
 
 /** Fold a normalized-world reference point into the view matrix using JS double precision. */
 function matrixRelativeToAnchor(
-  matrix: readonly number[],
+  matrix: ArrayLike<number>,
   anchor: readonly [number, number],
+  relative = new Float32Array(16),
 ): Float32Array {
-  if (matrix.length !== 16 || !matrix.every(Number.isFinite)) {
+  if (matrix.length !== 16) {
     throw new GridError("map provided an invalid custom-layer matrix");
   }
-  const relative = [...matrix];
+  for (let index = 0; index < 16; index += 1) {
+    const value = matrix[index];
+    if (value === undefined || !Number.isFinite(value)) {
+      throw new GridError("map provided an invalid custom-layer matrix");
+    }
+    relative[index] = value;
+  }
   relative[12] = matrix[0] * anchor[0] + matrix[4] * anchor[1] + matrix[12];
   relative[13] = matrix[1] * anchor[0] + matrix[5] * anchor[1] + matrix[13];
   relative[14] = matrix[2] * anchor[0] + matrix[6] * anchor[1] + matrix[14];
   relative[15] = matrix[3] * anchor[0] + matrix[7] * anchor[1] + matrix[15];
-  return new Float32Array(relative);
+  return relative;
 }
 
 const GLOBE_RADIUS = 8192 / (2 * Math.PI);
@@ -642,11 +655,15 @@ function longitudeLatitudeToGlobe(longitude: number, latitude: number): [number,
 }
 
 /** Multiply column-major 4x4 matrices. */
-function multiplyMatrices(left: ArrayLike<number>, right: ArrayLike<number>): number[] {
+function multiplyMatrices(
+  left: ArrayLike<number>,
+  right: ArrayLike<number>,
+  result = new Float64Array(16),
+): Float64Array {
   if (left.length !== 16 || right.length !== 16) {
     throw new GridError("map provided an invalid projection matrix");
   }
-  const result = new Array<number>(16).fill(0);
+  result.fill(0);
   for (let column = 0; column < 4; column += 1) {
     for (let row = 0; row < 4; row += 1) {
       for (let inner = 0; inner < 4; inner += 1) {
@@ -662,20 +679,27 @@ function multiplyMatrices(left: ArrayLike<number>, right: ArrayLike<number>): nu
 
 /** Translate a column-major matrix by a CPU-precision reference point. */
 function matrixRelativeToPoint(
-  matrix: readonly number[],
+  matrix: ArrayLike<number>,
   anchor: readonly [number, number, number],
+  relative = new Float32Array(16),
 ): Float32Array {
-  if (matrix.length !== 16 || !matrix.every(Number.isFinite)) {
+  if (matrix.length !== 16) {
     throw new GridError("map provided an invalid custom-layer matrix");
   }
-  const relative = [...matrix];
+  for (let index = 0; index < 16; index += 1) {
+    const value = matrix[index];
+    if (value === undefined || !Number.isFinite(value)) {
+      throw new GridError("map provided an invalid custom-layer matrix");
+    }
+    relative[index] = value;
+  }
   relative[12] = matrix[0] * anchor[0] + matrix[4] * anchor[1] + matrix[8] * anchor[2] + matrix[12];
   relative[13] = matrix[1] * anchor[0] + matrix[5] * anchor[1] + matrix[9] * anchor[2] + matrix[13];
   relative[14] =
     matrix[2] * anchor[0] + matrix[6] * anchor[1] + matrix[10] * anchor[2] + matrix[14];
   relative[15] =
     matrix[3] * anchor[0] + matrix[7] * anchor[1] + matrix[11] * anchor[2] + matrix[15];
-  return new Float32Array(relative);
+  return relative;
 }
 
 /** Create a tessellated surface over geographic or EPSG:3857 bounds. */
@@ -786,6 +810,7 @@ function createShaderGrid(
     lineOpacity: options.lineOpacity ?? 0.9,
   };
   validateStyle(style);
+  let color = parseHexColor(style.lineColor);
   const layerSettings: ShaderGridLayerUpdate = {
     beforeId: options.beforeId,
     minzoom: options.minzoom,
@@ -797,6 +822,9 @@ function createShaderGrid(
   let visible = true;
   let gl: ShaderGl | undefined;
   let resources: ShaderResources | undefined;
+  const mercatorMatrixBuffer = new Float32Array(16);
+  const globeMatrixBuffer = new Float32Array(16);
+  const globeProductBuffer = new Float64Array(16);
   const handle: ShaderGridHandle = {
     renderer: "webgl",
     update(next): void {
@@ -817,7 +845,10 @@ function createShaderGrid(
           }
         });
       }
-      if (next.lineColor !== undefined) style.lineColor = next.lineColor;
+      if (next.lineColor !== undefined) {
+        style.lineColor = next.lineColor;
+        color = parseHexColor(next.lineColor);
+      }
       if (next.lineWidth !== undefined) style.lineWidth = next.lineWidth;
       if (next.lineOpacity !== undefined) style.lineOpacity = next.lineOpacity;
       map.triggerRepaint?.();
@@ -910,12 +941,13 @@ function createShaderGrid(
       ) {
         throw new GridError("globe shader rendering requires Mapbox's globe projection matrices");
       }
-      const mercatorMatrix = matrixRelativeToAnchor(matrix, anchor);
+      const mercatorMatrix = matrixRelativeToAnchor(matrix, anchor, mercatorMatrixBuffer);
       const globeMatrix =
         isGlobe && projectionToMercatorMatrix
           ? matrixRelativeToPoint(
-              multiplyMatrices(matrix, projectionToMercatorMatrix),
+              multiplyMatrices(matrix, projectionToMercatorMatrix, globeProductBuffer),
               surface.globeAnchor,
+              globeMatrixBuffer,
             )
           : mercatorMatrix;
       const transition = isGlobe ? (projectionToMercatorTransition ?? 0) : 1;
@@ -969,7 +1001,6 @@ function createShaderGrid(
         context.uniform2f(resources.steps, steps[0], steps[1]);
         context.uniform2f(resources.origin, localOrigin[0], localOrigin[1]);
         context.uniform1i(resources.edgeBorders, edgeBorders ? 1 : 0);
-        const color = parseHexColor(style.lineColor);
         context.uniform4f(resources.color, color[0], color[1], color[2], color[3]);
         context.uniform1f(resources.width, style.lineWidth * (map.getPixelRatio?.() ?? 1));
         context.uniform1f(resources.opacity, style.lineOpacity);
@@ -1188,61 +1219,76 @@ interface ProjectedGridMesh {
 /** Build a WebGL mesh from pixel-boundary segments in normalized Web Mercator coordinates. */
 function meshFromWorldSegments(
   segments: { start: readonly [number, number]; end: readonly [number, number] }[],
+  fixedAnchor?: readonly [number, number],
 ): ProjectedGridMesh {
-  let minX = Number.POSITIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
-  for (const { start, end } of segments) {
-    minX = Math.min(minX, start[0], end[0]);
-    minY = Math.min(minY, start[1], end[1]);
-    maxX = Math.max(maxX, start[0], end[0]);
-    maxY = Math.max(maxY, start[1], end[1]);
+  let anchor = fixedAnchor;
+  if (!anchor) {
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const { start, end } of segments) {
+      minX = Math.min(minX, start[0], end[0]);
+      minY = Math.min(minY, start[1], end[1]);
+      maxX = Math.max(maxX, start[0], end[0]);
+      maxY = Math.max(maxY, start[1], end[1]);
+    }
+    anchor = segments.length ? [(minX + maxX) / 2, (minY + maxY) / 2] : [0.5, 0.5];
   }
-  const anchor: [number, number] = segments.length
-    ? [(minX + maxX) / 2, (minY + maxY) / 2]
-    : [0.5, 0.5];
   const globeAnchor = worldToGlobe(anchor[0], anchor[1]);
-  const vertices: number[] = [];
+  const vertices = new Float32Array(segments.length * 6 * 11);
+  let offset = 0;
+  const normalizeZero = (value: number): number => (Math.abs(value) < 1e-14 ? 0 : value);
   const appendVertex = (
     position: readonly [number, number],
     other: readonly [number, number],
+    globePosition: readonly [number, number, number],
+    globeOther: readonly [number, number, number],
     side: number,
   ): void => {
-    const globePosition = worldToGlobe(position[0], position[1]);
-    const globeOther = worldToGlobe(other[0], other[1]);
-    vertices.push(
-      position[0] - anchor[0],
-      position[1] - anchor[1],
-      other[0] - anchor[0],
-      other[1] - anchor[1],
-      side,
-      globePosition[0] - globeAnchor[0],
-      globePosition[1] - globeAnchor[1],
-      globePosition[2] - globeAnchor[2],
-      globeOther[0] - globeAnchor[0],
-      globeOther[1] - globeAnchor[1],
-      globeOther[2] - globeAnchor[2],
-    );
+    vertices[offset++] = normalizeZero(position[0] - anchor[0]);
+    vertices[offset++] = normalizeZero(position[1] - anchor[1]);
+    vertices[offset++] = normalizeZero(other[0] - anchor[0]);
+    vertices[offset++] = normalizeZero(other[1] - anchor[1]);
+    vertices[offset++] = side;
+    vertices[offset++] = globePosition[0] - globeAnchor[0];
+    vertices[offset++] = globePosition[1] - globeAnchor[1];
+    vertices[offset++] = globePosition[2] - globeAnchor[2];
+    vertices[offset++] = globeOther[0] - globeAnchor[0];
+    vertices[offset++] = globeOther[1] - globeAnchor[1];
+    vertices[offset++] = globeOther[2] - globeAnchor[2];
   };
   for (const { start, end } of segments) {
-    appendVertex(start, end, -1);
-    appendVertex(start, end, 1);
-    appendVertex(end, start, 1);
-    appendVertex(start, end, 1);
-    appendVertex(end, start, -1);
-    appendVertex(end, start, 1);
+    const globeStart = worldToGlobe(start[0], start[1]);
+    const globeEnd = worldToGlobe(end[0], end[1]);
+    appendVertex(start, end, globeStart, globeEnd, -1);
+    appendVertex(start, end, globeStart, globeEnd, 1);
+    appendVertex(end, start, globeEnd, globeStart, 1);
+    appendVertex(start, end, globeStart, globeEnd, 1);
+    appendVertex(end, start, globeEnd, globeStart, -1);
+    appendVertex(end, start, globeEnd, globeStart, 1);
   }
-  return { vertices: new Float32Array(vertices), anchor, globeAnchor };
+  return { vertices, anchor, globeAnchor };
 }
 
-/** Generate tile-pixel edge geometry using the nearest-neighbour sampling lattice. */
-function tileSnappedGridMesh(
+type TileCoordinate = readonly [x: number, y: number];
+type WorldSegment = { start: readonly [number, number]; end: readonly [number, number] };
+
+const DEFAULT_TILE_SNAPPED_MIN_ZOOM = 5;
+const DEFAULT_TILE_SNAPPED_MAX_TILES = 120;
+const DEFAULT_TILE_SNAPPED_CACHE_SIZE = 240;
+const TILE_TRACE_MAX_ROWS_PER_SLICE = 512;
+const TILE_TRACE_SLICE_BUDGET_MS = 8;
+const TILE_INTERPOLATION_TOLERANCE = 0.001;
+const MERCATOR_WORLD_SIZE = 40_075_016.68557849;
+const MERCATOR_HALF_WORLD = MERCATOR_WORLD_SIZE / 2;
+
+/** Return visible tiles nearest the viewport centre, bounded without enumerating the full view. */
+function visibleTileCoordinates(
   map: MapLike,
   options: ShaderTileSnappedGridOptions,
-  toChart: (point: [number, number]) => [number, number],
   chartBounds: readonly [minX: number, minY: number, maxX: number, maxY: number],
-): ProjectedGridMesh {
+): TileCoordinate[] {
   const bounds = map.getBounds();
   const maxLatitude = 85.0511287798066;
   const clampLatitude = (latitude: number): number =>
@@ -1262,6 +1308,7 @@ function tileSnappedGridMesh(
     return ((1 - Math.log(Math.tan(Math.PI / 4 + radians / 2)) / Math.PI) / 2) * pixelWorldSize;
   };
   const firstTileX = Math.max(
+    0,
     Math.floor(pixelX(west) / options.tileSize),
     Math.floor(
       (((chartBounds[0] + 20_037_508.342789244) / 40_075_016.68557849) * pixelWorldSize) /
@@ -1269,6 +1316,7 @@ function tileSnappedGridMesh(
     ),
   );
   const lastTileX = Math.min(
+    tileCount - 1,
     Math.ceil(pixelX(east) / options.tileSize) - 1,
     Math.ceil(
       (((chartBounds[2] + 20_037_508.342789244) / 40_075_016.68557849) * pixelWorldSize) /
@@ -1291,109 +1339,400 @@ function tileSnappedGridMesh(
         options.tileSize,
     ) - 1,
   );
-  const firstPixelX = firstTileX * options.tileSize;
-  const lastPixelX = (lastTileX + 1) * options.tileSize;
-  const firstPixelY = firstTileY * options.tileSize;
-  const lastPixelY = (lastTileY + 1) * options.tileSize;
-  const width = lastPixelX - firstPixelX;
-  const height = lastPixelY - firstPixelY;
-  if (width <= 0 || height <= 0 || !Number.isSafeInteger(width) || !Number.isSafeInteger(height)) {
-    return meshFromWorldSegments([]);
+  if (firstTileX > lastTileX || firstTileY > lastTileY) {
+    return [];
   }
 
+  const maxTiles = options.maxTiles ?? DEFAULT_TILE_SNAPPED_MAX_TILES;
+  const centerX = Math.max(
+    firstTileX,
+    Math.min(lastTileX, Math.floor(pixelX((west + east) / 2) / options.tileSize)),
+  );
+  const centerY = Math.max(
+    firstTileY,
+    Math.min(lastTileY, Math.floor(pixelY((south + north) / 2) / options.tileSize)),
+  );
+  const candidates: { coordinate: TileCoordinate; distance: number }[] = [];
+  const viewWidth = lastTileX - firstTileX + 1;
+  const viewHeight = lastTileY - firstTileY + 1;
+  const appendCandidate = (x: number, y: number): void => {
+    candidates.push({ coordinate: [x, y], distance: (x - centerX) ** 2 + (y - centerY) ** 2 });
+  };
+  if (viewWidth * viewHeight <= maxTiles) {
+    for (let y = firstTileY; y <= lastTileY; y += 1) {
+      for (let x = firstTileX; x <= lastTileX; x += 1) {
+        appendCandidate(x, y);
+      }
+    }
+  } else {
+    const maxRadius = Math.max(viewWidth, viewHeight);
+    for (let radius = 0; radius <= maxRadius && candidates.length < maxTiles; radius += 1) {
+      const minX = Math.max(firstTileX, centerX - radius);
+      const maxX = Math.min(lastTileX, centerX + radius);
+      const minY = Math.max(firstTileY, centerY - radius);
+      const maxY = Math.min(lastTileY, centerY + radius);
+      for (let x = minX; x <= maxX && candidates.length < maxTiles; x += 1) {
+        if (minY === centerY - radius) appendCandidate(x, minY);
+        if (maxY !== minY && maxY === centerY + radius) appendCandidate(x, maxY);
+      }
+      for (let y = minY + 1; y < maxY && candidates.length < maxTiles; y += 1) {
+        if (minX === centerX - radius) appendCandidate(minX, y);
+        if (maxX !== minX && maxX === centerX + radius) appendCandidate(maxX, y);
+      }
+      if (candidates.length > maxTiles) {
+        candidates.length = maxTiles;
+      }
+    }
+  }
+  candidates.sort((a, b) => a.distance - b.distance);
+  return candidates.map(({ coordinate }) => coordinate);
+}
+
+/** Trace one tile incrementally, interpolating projected pixel rows where the affine error allows. */
+function* traceTileSegments(
+  tile: TileCoordinate,
+  options: ShaderTileSnappedGridOptions,
+  toChart: (point: [number, number]) => [number, number],
+): Generator<void, WorldSegment[], void> {
+  const [tileX, tileY] = tile;
+  const size = options.tileSize;
+  const worldSize = options.tileSize * 2 ** options.zoom;
   const [originX, pixelWidth, rowRotation, originY, columnRotation, pixelHeight] =
     options.affine_transform;
   const determinant = pixelWidth * pixelHeight - rowRotation * columnRotation;
   const [rows, columns] = options.shape;
-  const sampleRow = (globalY: number): Float64Array => {
-    const values = new Float64Array(width);
-    values.fill(-1);
-    const mercatorY =
-      20_037_508.342789244 - ((globalY + 0.5) / pixelWorldSize) * 40_075_016.68557849;
-    for (let offsetX = 0; offsetX < width; offsetX += 1) {
-      const globalX = firstPixelX + offsetX;
-      const mercatorX =
-        ((globalX + 0.5) / pixelWorldSize) * 40_075_016.68557849 - 20_037_508.342789244;
-      const [x, y] = toChart([mercatorX, mercatorY]);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+  const isMercatorChart = options.crs === "EPSG:3857";
+  const columnX = pixelHeight / determinant;
+  const columnY = -rowRotation / determinant;
+  const columnOffset = -columnX * originX - columnY * originY;
+  const rowX = -columnRotation / determinant;
+  const rowY = pixelWidth / determinant;
+  const rowOffset = -rowX * originX - rowY * originY;
+  const projectPixel = (column: number, row: number): [number, number] => {
+    const globalX = tileX * size + column;
+    const globalY = tileY * size + row;
+    const mercatorY = MERCATOR_HALF_WORLD - ((globalY + 0.5) / worldSize) * MERCATOR_WORLD_SIZE;
+    const mercatorX = ((globalX + 0.5) / worldSize) * MERCATOR_WORLD_SIZE - MERCATOR_HALF_WORLD;
+    return toChart([mercatorX, mercatorY]);
+  };
+  const toWorld = (column: number, row: number): [number, number] => {
+    const x = (tileX * size + column) / worldSize;
+    const y = (tileY * size + row) / worldSize;
+    return [x === 0 ? 0 : x, y === 0 ? 0 : y];
+  };
+  const segments: WorldSegment[] = [];
+  const verticalRunStarts = new Float64Array(size + 1);
+  verticalRunStarts.fill(Number.NaN);
+  type InterpolationSpan = {
+    start: number;
+    middle: number;
+    end: number;
+    startPoint: [number, number];
+    middlePoint: [number, number];
+    endPoint: [number, number];
+    exact: boolean;
+  };
+  const spans: InterpolationSpan[] = [];
+  const appendSpans = (
+    row: number,
+    start: number,
+    startPoint: [number, number],
+    end: number,
+    endPoint: [number, number],
+    depth: number,
+  ): void => {
+    const middle = (start + end) / 2;
+    const middlePoint = projectPixel(middle, row);
+    const predictedColumn =
+      columnX * ((startPoint[0] + endPoint[0]) / 2) +
+      columnY * ((startPoint[1] + endPoint[1]) / 2) +
+      columnOffset;
+    const predictedRow =
+      rowX * ((startPoint[0] + endPoint[0]) / 2) +
+      rowY * ((startPoint[1] + endPoint[1]) / 2) +
+      rowOffset;
+    const actualColumn = columnX * middlePoint[0] + columnY * middlePoint[1] + columnOffset;
+    const actualRow = rowX * middlePoint[0] + rowY * middlePoint[1] + rowOffset;
+    const exact =
+      Math.hypot(actualColumn - predictedColumn, actualRow - predictedRow) >
+      TILE_INTERPOLATION_TOLERANCE;
+    if (exact && end - start > 2 && depth < 16) {
+      appendSpans(row, start, startPoint, middle, middlePoint, depth + 1);
+      appendSpans(row, middle, middlePoint, end, endPoint, depth + 1);
+      return;
+    }
+    spans.push({ start, middle, end, startPoint, middlePoint, endPoint, exact });
+  };
+  const sampleRow = (row: number, cells: Float64Array): void => {
+    if (isMercatorChart) {
+      const globalY = tileY * size + row;
+      const globalX = tileX * size;
+      const mercatorPixelSize = MERCATOR_WORLD_SIZE / worldSize;
+      const x = ((globalX + 0.5) / worldSize) * MERCATOR_WORLD_SIZE - MERCATOR_HALF_WORLD;
+      const y = MERCATOR_HALF_WORLD - ((globalY + 0.5) / worldSize) * MERCATOR_WORLD_SIZE;
+      const firstColumn = columnX * x + columnY * y + columnOffset;
+      const firstRasterRow = rowX * x + rowY * y + rowOffset;
+      const columnIncrement = columnX * mercatorPixelSize;
+      const rowIncrement = rowX * mercatorPixelSize;
+      const columnRoundoff =
+        Number.EPSILON *
+        64 *
+        (Math.abs(columnX * x) +
+          Math.abs(columnY * y) +
+          Math.abs(columnOffset) +
+          size * Math.abs(columnIncrement));
+      const rowRoundoff =
+        Number.EPSILON *
+        64 *
+        (Math.abs(rowX * x) +
+          Math.abs(rowY * y) +
+          Math.abs(rowOffset) +
+          size * Math.abs(rowIncrement));
+      for (let column = 0; column <= size; column += 1) {
+        const pixelX = globalX + column;
+        if (pixelX < 0 || pixelX >= worldSize || globalY < 0 || globalY >= worldSize) {
+          cells[column] = -1;
+          continue;
+        }
+        let pixelColumn = firstColumn + column * columnIncrement;
+        let pixelRow = firstRasterRow + column * rowIncrement;
+        if (
+          Math.abs(pixelColumn - Math.round(pixelColumn)) <= columnRoundoff ||
+          Math.abs(pixelRow - Math.round(pixelRow)) <= rowRoundoff
+        ) {
+          const point = projectPixel(column, row);
+          pixelColumn = columnX * point[0] + columnY * point[1] + columnOffset;
+          pixelRow = rowX * point[0] + rowY * point[1] + rowOffset;
+        }
+        const cellColumn = Math.floor(pixelColumn);
+        const cellRow = Math.floor(pixelRow);
+        cells[column] =
+          cellRow >= 0 && cellRow < rows && cellColumn >= 0 && cellColumn < columns
+            ? cellRow * columns + cellColumn
+            : -1;
+      }
+      return;
+    }
+    spans.length = 0;
+    appendSpans(row, 0, projectPixel(0, row), size, projectPixel(size, row), 0);
+    let spanIndex = 0;
+    for (let column = 0; column <= size; column += 1) {
+      const globalX = tileX * size + column;
+      const globalY = tileY * size + row;
+      if (globalX < 0 || globalX >= worldSize || globalY < 0 || globalY >= worldSize) {
+        cells[column] = -1;
         continue;
       }
-      const dx = x - originX;
-      const dy = y - originY;
-      const column = Math.floor((pixelHeight * dx - rowRotation * dy) / determinant);
-      const row = Math.floor((pixelWidth * dy - columnRotation * dx) / determinant);
-      if (row >= 0 && row < rows && column >= 0 && column < columns) {
-        values[offsetX] = row * columns + column;
+      while (spanIndex < spans.length - 1 && column > spans[spanIndex].end) {
+        spanIndex += 1;
       }
+      const span = spans[spanIndex];
+      let x: number;
+      let y: number;
+      if (column === span.start) {
+        x = span.startPoint[0];
+        y = span.startPoint[1];
+      } else if (column === span.middle) {
+        x = span.middlePoint[0];
+        y = span.middlePoint[1];
+      } else if (column === span.end) {
+        x = span.endPoint[0];
+        y = span.endPoint[1];
+      } else if (span.exact) {
+        const point = projectPixel(column, row);
+        x = point[0];
+        y = point[1];
+      } else if (column < span.middle) {
+        const ratio = (column - span.start) / (span.middle - span.start);
+        x = span.startPoint[0] + (span.middlePoint[0] - span.startPoint[0]) * ratio;
+        y = span.startPoint[1] + (span.middlePoint[1] - span.startPoint[1]) * ratio;
+      } else {
+        const ratio = (column - span.middle) / (span.end - span.middle);
+        x = span.middlePoint[0] + (span.endPoint[0] - span.middlePoint[0]) * ratio;
+        y = span.middlePoint[1] + (span.endPoint[1] - span.middlePoint[1]) * ratio;
+      }
+      let pixelColumn = columnX * x + columnY * y + columnOffset;
+      let pixelRow = rowX * x + rowY * y + rowOffset;
+      const columnFraction = pixelColumn - Math.floor(pixelColumn);
+      const rowFraction = pixelRow - Math.floor(pixelRow);
+      if (
+        !span.exact &&
+        column !== size &&
+        (Math.min(columnFraction, 1 - columnFraction) <= TILE_INTERPOLATION_TOLERANCE ||
+          Math.min(rowFraction, 1 - rowFraction) <= TILE_INTERPOLATION_TOLERANCE)
+      ) {
+        const point = projectPixel(column, row);
+        pixelColumn = columnX * point[0] + columnY * point[1] + columnOffset;
+        pixelRow = rowX * point[0] + rowY * point[1] + rowOffset;
+      }
+      const cellColumn = Math.floor(pixelColumn);
+      const cellRow = Math.floor(pixelRow);
+      cells[column] =
+        cellRow >= 0 && cellRow < rows && cellColumn >= 0 && cellColumn < columns
+          ? cellRow * columns + cellColumn
+          : -1;
     }
-    return values;
   };
-  const toWorld = (pixelXValue: number, pixelYValue: number): [number, number] => [
-    pixelXValue / pixelWorldSize,
-    pixelYValue / pixelWorldSize,
-  ];
-  const segments: {
-    start: [number, number];
-    end: [number, number];
-  }[] = [];
-  const verticalRunStarts = new Float64Array(width + 1);
-  verticalRunStarts.fill(Number.NaN);
-  let previous = sampleRow(firstPixelY);
-  for (let rowOffset = 0; rowOffset < height; rowOffset += 1) {
-    const globalY = firstPixelY + rowOffset;
-    const current = rowOffset === 0 ? previous : sampleRow(globalY);
-    for (let edgeX = 1; edgeX <= width; edgeX += 1) {
+
+  let current = new Float64Array(size + 1);
+  let below = new Float64Array(size + 1);
+  sampleRow(0, current);
+  for (let row = 0; row < size; row += 1) {
+    sampleRow(row + 1, below);
+    for (let edgeX = 1; edgeX <= size; edgeX += 1) {
       const differs =
-        edgeX < width &&
+        edgeX <= size &&
         current[edgeX - 1] >= 0 &&
         current[edgeX] >= 0 &&
         current[edgeX - 1] !== current[edgeX];
       const start = verticalRunStarts[edgeX];
       if (differs && Number.isNaN(start)) {
-        verticalRunStarts[edgeX] = globalY;
+        verticalRunStarts[edgeX] = row;
       } else if (!differs && !Number.isNaN(start)) {
         segments.push({
-          start: toWorld(firstPixelX + edgeX, start),
-          end: toWorld(firstPixelX + edgeX, globalY),
+          start: toWorld(edgeX, start),
+          end: toWorld(edgeX, row),
         });
         verticalRunStarts[edgeX] = Number.NaN;
       }
     }
-    if (rowOffset > 0) {
-      let horizontalRunStart = -1;
-      for (let x = 0; x < width; x += 1) {
-        const above = previous[x];
-        const below = current[x];
-        const horizontalEdge = above >= 0 && below >= 0 && above !== below;
-        if (horizontalEdge && horizontalRunStart < 0) {
-          horizontalRunStart = x;
-        } else if (!horizontalEdge && horizontalRunStart >= 0) {
-          segments.push({
-            start: toWorld(firstPixelX + horizontalRunStart, globalY),
-            end: toWorld(firstPixelX + x, globalY),
-          });
-          horizontalRunStart = -1;
-        }
-      }
-      if (horizontalRunStart >= 0) {
+    let horizontalRunStart = -1;
+    for (let x = 0; x < size; x += 1) {
+      const horizontalEdge = current[x] >= 0 && below[x] >= 0 && current[x] !== below[x];
+      if (horizontalEdge && horizontalRunStart < 0) {
+        horizontalRunStart = x;
+      } else if (!horizontalEdge && horizontalRunStart >= 0) {
         segments.push({
-          start: toWorld(firstPixelX + horizontalRunStart, globalY),
-          end: toWorld(lastPixelX, globalY),
+          start: toWorld(horizontalRunStart, row + 1),
+          end: toWorld(x, row + 1),
         });
+        horizontalRunStart = -1;
       }
     }
-    previous = current;
-  }
-  for (let edgeX = 1; edgeX < width; edgeX += 1) {
-    const start = verticalRunStarts[edgeX];
-    if (!Number.isNaN(start)) {
+    if (horizontalRunStart >= 0) {
       segments.push({
-        start: toWorld(firstPixelX + edgeX, start),
-        end: toWorld(firstPixelX + edgeX, lastPixelY),
+        start: toWorld(horizontalRunStart, row + 1),
+        end: toWorld(size, row + 1),
       });
     }
+    const previous = current;
+    current = below;
+    below = previous;
+    yield;
   }
-  return meshFromWorldSegments(segments);
+  for (let edgeX = 1; edgeX <= size; edgeX += 1) {
+    const start = verticalRunStarts[edgeX];
+    if (!Number.isNaN(start)) {
+      segments.push({ start: toWorld(edgeX, start), end: toWorld(edgeX, size) });
+    }
+  }
+  return segments;
+}
+
+/** Build a visible tile mesh in short main-thread slices while retaining traced tiles in an LRU. */
+function buildTileSnappedMesh(
+  map: MapLike,
+  options: ShaderTileSnappedGridOptions,
+  toChart: (point: [number, number]) => [number, number],
+  chartBounds: readonly [minX: number, minY: number, maxX: number, maxY: number],
+  anchor: readonly [number, number],
+  globeAnchor: readonly [number, number, number],
+  cache: Map<string, Float32Array>,
+  previousTileSet: { key: string; mesh: ProjectedGridMesh } | undefined,
+  saveTileSet: (key: string, mesh: ProjectedGridMesh) => void,
+  isCancelled: () => boolean,
+): Promise<ProjectedGridMesh> {
+  const minZoom = options.minZoom ?? DEFAULT_TILE_SNAPPED_MIN_ZOOM;
+  if ((map.getZoom?.() ?? minZoom) < minZoom || isCancelled()) {
+    return Promise.resolve({ vertices: new Float32Array(0), anchor, globeAnchor });
+  }
+  const coordinates = visibleTileCoordinates(map, options, chartBounds);
+  const tileSetKey = coordinates.map(([x, y]) => `${x}/${y}`).join(",");
+  if (previousTileSet?.key === tileSetKey) {
+    return Promise.resolve(previousTileSet.mesh);
+  }
+  const tileVertices: Float32Array[] = [];
+  const cacheSize = options.maxCachedTiles ?? DEFAULT_TILE_SNAPPED_CACHE_SIZE;
+  let tileIndex = 0;
+  let generator: Generator<void, WorldSegment[], void> | undefined;
+  let tracingTile: TileCoordinate | undefined;
+  let rowsInSlice = 0;
+
+  return new Promise((resolve, reject) => {
+    const processSlice = (): void => {
+      if (isCancelled() || (map.getZoom?.() ?? minZoom) < minZoom) {
+        resolve({ vertices: new Float32Array(0), anchor, globeAnchor });
+        return;
+      }
+      try {
+        rowsInSlice = 0;
+        const sliceStart = globalThis.performance.now();
+        while (
+          tileIndex < coordinates.length &&
+          rowsInSlice < TILE_TRACE_MAX_ROWS_PER_SLICE &&
+          (rowsInSlice === 0 ||
+            globalThis.performance.now() - sliceStart < TILE_TRACE_SLICE_BUDGET_MS)
+        ) {
+          if (!generator) {
+            const coordinate = coordinates[tileIndex];
+            const key = `${coordinate[0]}/${coordinate[1]}`;
+            const cached = cache.get(key);
+            if (cached) {
+              cache.delete(key);
+              cache.set(key, cached);
+              tileVertices.push(cached);
+              tileIndex += 1;
+              continue;
+            }
+            tracingTile = coordinate;
+            generator = traceTileSegments(coordinate, options, toChart);
+          }
+          const result = generator.next();
+          if (result.done) {
+            if (!tracingTile) {
+              throw new GridError("tile tracing completed without an active tile");
+            }
+            const key = `${tracingTile[0]}/${tracingTile[1]}`;
+            const tileGeometry = meshFromWorldSegments(result.value, anchor).vertices;
+            cache.set(key, tileGeometry);
+            while (cache.size > cacheSize) {
+              const leastRecentlyUsed = cache.keys().next().value;
+              if (leastRecentlyUsed === undefined) {
+                break;
+              }
+              cache.delete(leastRecentlyUsed);
+            }
+            tileVertices.push(tileGeometry);
+            generator = undefined;
+            tracingTile = undefined;
+            tileIndex += 1;
+          } else {
+            rowsInSlice += 1;
+          }
+        }
+        if (tileIndex >= coordinates.length) {
+          const vertices = new Float32Array(
+            tileVertices.reduce((count, tile) => count + tile.length, 0),
+          );
+          let offset = 0;
+          for (const tile of tileVertices) {
+            vertices.set(tile, offset);
+            offset += tile.length;
+          }
+          const mesh = { vertices, anchor, globeAnchor };
+          if (!isCancelled()) {
+            saveTileSet(tileSetKey, mesh);
+          }
+          resolve(mesh);
+        } else {
+          setTimeout(processSlice, 0);
+        }
+      } catch (error) {
+        reject(error);
+      }
+    };
+    setTimeout(processSlice, 0);
+  });
 }
 
 interface ProjectedShaderResources {
@@ -1563,6 +1902,7 @@ void main() {
 type ShaderMeshLayerOptions = ShaderGridStyleUpdate &
   ShaderGridLayerUpdate & {
     id?: string;
+    minBuildZoom?: number;
   };
 
 function createProjectedGeometryGrid(
@@ -1571,7 +1911,8 @@ function createProjectedGeometryGrid(
   vertices: Float32Array,
   anchor: readonly [number, number],
   globeAnchor: readonly [number, number, number],
-  refreshMesh?: () => ProjectedGridMesh,
+  refreshMesh?: () => ProjectedGridMesh | Promise<ProjectedGridMesh>,
+  cancelRefresh?: () => void,
 ): ShaderGridHandle {
   const style: Required<ShaderGridStyleUpdate> = {
     lineColor: options.lineColor ?? "#e63946",
@@ -1579,6 +1920,7 @@ function createProjectedGeometryGrid(
     lineOpacity: options.lineOpacity ?? 0.9,
   };
   validateStyle(style);
+  let color = parseHexColor(style.lineColor);
   const layerSettings: ShaderGridLayerUpdate = {
     beforeId: options.beforeId,
     minzoom: options.minzoom,
@@ -1590,7 +1932,12 @@ function createProjectedGeometryGrid(
   let visible = true;
   let gl: ShaderGl | undefined;
   let resources: ProjectedShaderResources | undefined;
+  const mercatorMatrixBuffer = new Float32Array(16);
+  const globeMatrixBuffer = new Float32Array(16);
+  const globeProductBuffer = new Float64Array(16);
   let mesh: ProjectedGridMesh = { vertices, anchor, globeAnchor };
+  let refreshInProgress = false;
+  let refreshQueued = false;
   const releaseResources = (): void => {
     if (gl && resources) {
       gl.deleteBuffer(resources.buffer);
@@ -1606,11 +1953,12 @@ function createProjectedGeometryGrid(
   const handleContextLost = (): void => {
     resources = undefined;
   };
-  const handleMoveEnd = (): void => {
-    if (!refreshMesh || removed) {
+  const uploadMesh = (nextMesh: ProjectedGridMesh): void => {
+    if (nextMesh === mesh) {
+      map.triggerRepaint?.();
       return;
     }
-    mesh = refreshMesh();
+    mesh = nextMesh;
     if (gl && resources) {
       const previousBuffer = gl.getParameter(gl.ARRAY_BUFFER_BINDING) as object | null;
       gl.bindBuffer(gl.ARRAY_BUFFER, resources.buffer);
@@ -1618,6 +1966,33 @@ function createProjectedGeometryGrid(
       gl.bindBuffer(gl.ARRAY_BUFFER, previousBuffer);
     }
     map.triggerRepaint?.();
+  };
+  const handleMoveEnd = (): void => {
+    if (!refreshMesh || removed) {
+      return;
+    }
+    if (refreshInProgress) {
+      refreshQueued = true;
+      return;
+    }
+    refreshInProgress = true;
+    Promise.resolve()
+      .then(refreshMesh)
+      .then((nextMesh) => {
+        if (!removed) {
+          uploadMesh(nextMesh);
+        }
+      })
+      .catch((error: unknown) => {
+        console.error("[mapbox-bbox-grid] Tile-snapped grid mesh generation failed:", error);
+      })
+      .finally(() => {
+        refreshInProgress = false;
+        if (refreshQueued && !removed) {
+          refreshQueued = false;
+          handleMoveEnd();
+        }
+      });
   };
   const handleContextRestored = (): void => {
     if (gl && !removed) {
@@ -1641,7 +2016,10 @@ function createProjectedGeometryGrid(
         });
         Object.assign(layerSettings, next);
       }
-      if (next.lineColor !== undefined) style.lineColor = next.lineColor;
+      if (next.lineColor !== undefined) {
+        style.lineColor = next.lineColor;
+        color = parseHexColor(next.lineColor);
+      }
       if (next.lineWidth !== undefined) style.lineWidth = next.lineWidth;
       if (next.lineOpacity !== undefined) style.lineOpacity = next.lineOpacity;
       map.triggerRepaint?.();
@@ -1661,7 +2039,9 @@ function createProjectedGeometryGrid(
     remove(): void {
       if (!removed) {
         removed = true;
+        cancelRefresh?.();
         map.off("moveend", handleMoveEnd);
+        map.off("zoomend", handleMoveEnd);
         map.off("webglcontextlost", handleContextLost);
         map.off("webglcontextrestored", handleContextRestored);
         whenStyleReady(map, () => {
@@ -1696,6 +2076,7 @@ function createProjectedGeometryGrid(
         !visible ||
         !resources ||
         mesh.vertices.length === 0 ||
+        (options.minBuildZoom !== undefined && zoom !== undefined && zoom < options.minBuildZoom) ||
         (zoom !== undefined &&
           ((layerSettings.minzoom !== undefined && zoom < layerSettings.minzoom) ||
             (layerSettings.maxzoom !== undefined && zoom >= layerSettings.maxzoom)))
@@ -1713,12 +2094,13 @@ function createProjectedGeometryGrid(
       ) {
         throw new GridError("globe shader rendering requires Mapbox's globe projection matrices");
       }
-      const mercatorMatrix = matrixRelativeToAnchor(matrix, mesh.anchor);
+      const mercatorMatrix = matrixRelativeToAnchor(matrix, mesh.anchor, mercatorMatrixBuffer);
       const globeMatrix =
         isGlobe && projectionToMercatorMatrix
           ? matrixRelativeToPoint(
-              multiplyMatrices(matrix, projectionToMercatorMatrix),
+              multiplyMatrices(matrix, projectionToMercatorMatrix, globeProductBuffer),
               mesh.globeAnchor,
+              globeMatrixBuffer,
             )
           : mercatorMatrix;
       const transition = isGlobe ? (projectionToMercatorTransition ?? 0) : 1;
@@ -1760,7 +2142,6 @@ function createProjectedGeometryGrid(
         context.uniform2f(resources.viewport, viewport[2], viewport[3]);
         context.uniform4f(resources.clippingPlane, ...localClippingPlane);
         context.uniform1f(resources.clippingActive, clippingPlane ? 1 : 0);
-        const color = parseHexColor(style.lineColor);
         context.uniform4f(resources.color, color[0], color[1], color[2], color[3]);
         context.uniform1f(resources.width, style.lineWidth * (map.getPixelRatio?.() ?? 1));
         context.uniform1f(resources.opacity, style.lineOpacity);
@@ -1781,7 +2162,9 @@ function createProjectedGeometryGrid(
     },
     onRemove(_map: unknown, context: ShaderGl): void {
       removed = true;
+      cancelRefresh?.();
       map.off("moveend", handleMoveEnd);
+      map.off("zoomend", handleMoveEnd);
       map.off("webglcontextlost", handleContextLost);
       map.off("webglcontextrestored", handleContextRestored);
       context.deleteBuffer(resources?.buffer ?? null);
@@ -1792,12 +2175,16 @@ function createProjectedGeometryGrid(
   };
   if (refreshMesh) {
     map.on("moveend", handleMoveEnd);
+    map.on("zoomend", handleMoveEnd);
   }
   map.on("webglcontextlost", handleContextLost);
   map.on("webglcontextrestored", handleContextRestored);
   whenStyleReady(map, () => {
     if (!removed) {
       map.addLayer(customLayer, options.beforeId);
+      if (refreshMesh) {
+        handleMoveEnd();
+      }
     }
   });
   return handle;
@@ -2008,6 +2395,18 @@ export function addShaderTileSnappedGrid(
   ) {
     throw new GridError("zoom must be a non-negative integer and tileSize a positive integer");
   }
+  const minZoom = options.minZoom ?? DEFAULT_TILE_SNAPPED_MIN_ZOOM;
+  const maxTiles = options.maxTiles ?? DEFAULT_TILE_SNAPPED_MAX_TILES;
+  const maxCachedTiles = options.maxCachedTiles ?? DEFAULT_TILE_SNAPPED_CACHE_SIZE;
+  if (!Number.isFinite(minZoom) || minZoom < 0) {
+    throw new GridError("minZoom must be a non-negative finite number");
+  }
+  if (!Number.isSafeInteger(maxTiles) || maxTiles <= 0) {
+    throw new GridError("maxTiles must be a positive integer");
+  }
+  if (!Number.isSafeInteger(maxCachedTiles) || maxCachedTiles <= 0) {
+    throw new GridError("maxCachedTiles must be a positive integer");
+  }
   if (options.resampling !== undefined && options.resampling !== "nearest") {
     throw new GridError('resampling must be "nearest"');
   }
@@ -2024,23 +2423,22 @@ export function addShaderTileSnappedGrid(
 
   let toChart: (point: [number, number]) => [number, number];
   let toMercator: (point: [number, number]) => [number, number];
-  try {
-    const transform = proj4("EPSG:3857", options.crs);
-    toChart = (point) => {
-      const projected = transform.forward(point);
-      return [projected[0], projected[1]];
-    };
-    const reverseTransform = proj4(options.crs, "EPSG:3857");
-    toMercator = (point) => {
-      const projected = reverseTransform.forward(point);
-      return [projected[0], projected[1]];
-    };
-  } catch (error) {
-    throw new GridError(
-      `could not create a transform between EPSG:3857 and "${options.crs}": ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
+  if (options.crs === "EPSG:3857") {
+    toChart = (point) => point;
+    toMercator = (point) => point;
+  } else {
+    try {
+      const transform = proj4("EPSG:3857", options.crs);
+      toChart = (point) => transform.forward(point);
+      const reverseTransform = proj4(options.crs, "EPSG:3857");
+      toMercator = (point) => reverseTransform.forward(point);
+    } catch (error) {
+      throw new GridError(
+        `could not create a transform between EPSG:3857 and "${options.crs}": ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
   const [originX, pixelWidth, rowRotation, originY, columnRotation, pixelHeight] =
     options.affine_transform;
@@ -2076,13 +2474,39 @@ export function addShaderTileSnappedGrid(
     }
   }
   const chartBounds: [number, number, number, number] = [minX, minY, maxX, maxY];
-  const mesh = tileSnappedGridMesh(map, options, toChart, chartBounds);
+  let cancelled = false;
+  const fixedAnchor: [number, number] = [
+    (minX + maxX + MERCATOR_WORLD_SIZE) / (2 * MERCATOR_WORLD_SIZE),
+    (MERCATOR_WORLD_SIZE - minY - maxY) / (2 * MERCATOR_WORLD_SIZE),
+  ];
+  const emptyMesh = meshFromWorldSegments([], fixedAnchor);
+  const cache = new Map<string, Float32Array>();
+  let previousTileSet: { key: string; mesh: ProjectedGridMesh } | undefined;
   return createProjectedGeometryGrid(
     map,
-    options,
-    mesh.vertices,
-    mesh.anchor,
-    mesh.globeAnchor,
-    () => tileSnappedGridMesh(map, options, toChart, chartBounds),
+    { ...options, minBuildZoom: minZoom },
+    emptyMesh.vertices,
+    emptyMesh.anchor,
+    emptyMesh.globeAnchor,
+    () =>
+      buildTileSnappedMesh(
+        map,
+        options,
+        toChart,
+        chartBounds,
+        emptyMesh.anchor,
+        emptyMesh.globeAnchor,
+        cache,
+        previousTileSet,
+        (key, mesh) => {
+          previousTileSet = { key, mesh };
+        },
+        () => cancelled,
+      ),
+    () => {
+      cancelled = true;
+      cache.clear();
+      previousTileSet = undefined;
+    },
   );
 }

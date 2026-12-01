@@ -239,6 +239,13 @@ and origin from `zoom` and `tileSize`. The shader handle can update `lineColor`,
 affine transform and nearest-neighbour resampling used to render the raster. Pass the rendered
 transform (including any crop), shape, fixed tile zoom and tile size; the map's current zoom is not
 used. Its geometry refreshes for the visible area on map movement and supports Mercator and globe.
+Mesh generation defaults to a minimum map zoom of `5`, traces at most `120` visible tiles per
+build, and processes rows asynchronously in short time-bounded slices to keep the main thread
+responsive. EPSG:3857 cell lookup uses direct affine scanlines; other CRSs use adaptive row
+interpolation with exact projection near cell boundaries. Traced tiles are retained in a
+least-recently-used cache of up to `240` tiles, and an unchanged visible tile set reuses its merged
+mesh without rebuilding or re-uploading it. Configure the work limits with `minZoom`, `maxTiles`
+and `maxCachedTiles`.
 
 Shader styling is intentionally limited to solid `#rgb` or `#rrggbb` colors, positive line widths,
 and opacity from 0 to 1. It does not support Mapbox paint expressions, per-line feature properties,
@@ -327,7 +334,11 @@ pnpm check     # typecheck (tsc strict) + lint (Biome) + tests
 pnpm test      # run tests with Vitest
 pnpm lint:fix  # auto-format and fix lint issues
 pnpm build
+pnpm benchmark # run repeatable CPU benchmarks for grid and tile workloads
 ```
+
+`pnpm benchmark` prints median timings and generated feature, tile-byte or mesh-vertex counts.
+Timings are informational and vary by runtime and hardware.
 
 ## Local playground
 

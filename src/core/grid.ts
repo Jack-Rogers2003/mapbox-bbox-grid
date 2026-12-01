@@ -97,9 +97,11 @@ export class BBoxGrid {
   /** One LineString per grid line (efficient: no duplicated edges). */
   public lines(): LineFeatureCollection {
     const [west, south, east, north] = this.bbox;
+    const xs = this.xs;
+    const ys = this.ys;
     const features: LineFeature[] = [];
-    for (let index = 0; index < this.xs.length; index++) {
-      const x = this.xs[index];
+    for (let index = 0; index < xs.length; index++) {
+      const x = xs[index];
       features.push(
         lineFeature(
           [
@@ -110,8 +112,8 @@ export class BBoxGrid {
         ),
       );
     }
-    for (let index = 0; index < this.ys.length; index++) {
-      const y = this.ys[index];
+    for (let index = 0; index < ys.length; index++) {
+      const y = ys[index];
       features.push(
         lineFeature(
           [
@@ -131,13 +133,15 @@ export class BBoxGrid {
    * you need per-cell properties.
    */
   public cells(): LineFeatureCollection {
+    const xs = this.xs;
+    const ys = this.ys;
     const features: LineFeature[] = [];
     for (let row = 0; row < this.rows; row++) {
-      const y0 = this.ys[row];
-      const y1 = this.ys[row + 1];
+      const y0 = ys[row];
+      const y1 = ys[row + 1];
       for (let col = 0; col < this.cols; col++) {
-        const x0 = this.xs[col];
-        const x1 = this.xs[col + 1];
+        const x0 = xs[col];
+        const x1 = xs[col + 1];
         features.push(
           lineFeature(
             [
