@@ -1160,6 +1160,212 @@ test("tile-snapped interpolation preserves exact projected pixel classifications
   );
 });
 
+test("tile-snapped gdal-approx uses midpoint-checked source-pixel interpolation", async () => {
+  const worldSize = 40_075_016.68557849;
+  const halfWorld = worldSize / 2;
+  const tileSize = 64;
+  const zoom = 7;
+  const affine: [number, number, number, number, number, number] = [
+    600_000, 7_450, 0, 5_500_000, 0, -7_450,
+  ];
+  const shape: [number, number] = [64, 64];
+  const toMercator = proj4("EPSG:32630", "EPSG:3857");
+  const toChart = proj4("EPSG:3857", "EPSG:32630");
+  const center: [number, number] = [
+    affine[0] + (shape[1] * affine[1]) / 2,
+    affine[3] + (shape[0] * affine[5]) / 2,
+  ];
+  const [longitude, latitude] = proj4("EPSG:32630", "EPSG:4326").forward(center);
+  const fake = createFakeMap({
+    zoom: 10,
+    bounds: [longitude - 0.001, latitude - 0.001, longitude + 0.001, latitude + 0.001],
+  });
+  const handle = addShaderTileSnappedGrid(fake.map, {
+    crs: "EPSG:32630",
+    affine_transform: affine,
+    shape,
+    zoom,
+    tileSize,
+    minZoom: 0,
+    maxTiles: 1,
+    resampling: "gdal-approx",
+  });
+  const rawLayer = fake.layers.get("bboxgrid");
+  if (!rawLayer) throw new Error("custom GDAL-approx tile-snapped layer missing");
+  const webgl = createFakeWebGLContext();
+  (rawLayer as unknown as { onAdd(map: unknown, gl: unknown): void }).onAdd(
+    fake.map,
+    webgl.context,
+  );
+  await waitForBufferUploads(webgl.bufferUploads, 2);
+
+  const tileWorldPixels = tileSize * 2 ** zoom;
+  const centerMercator = toMercator.forward(center);
+  const tileX = Math.floor(
+    (((centerMercator[0] + halfWorld) / worldSize) * tileWorldPixels) / tileSize,
+  );
+  const tileY = Math.floor(
+    (((halfWorld - centerMercator[1]) / worldSize) * tileWorldPixels) / tileSize,
+  );
+  const determinant = affine[1] * affine[5];
+  const toSourcePixel = (column: number, row: number): [number, number] => {
+    const globalX = tileX * tileSize + column;
+    const globalY = tileY * tileSize + row;
+    const mercatorPoint: [number, number] = [
+      ((globalX + 0.5) / tileWorldPixels) * worldSize - halfWorld,
+      halfWorld - ((globalY + 0.5) / tileWorldPixels) * worldSize,
+    ];
+    const [x, y] = toChart.forward(mercatorPoint);
+    return [
+      (affine[5] * (x - affine[0])) / determinant,
+      (affine[1] * (y - affine[3])) / determinant,
+    ];
+  };
+  const cells: number[][] = [];
+  let interpolatedRows = 0;
+  let exactRows = 0;
+  const middle = Math.floor(tileSize / 2);
+  const last = tileSize - 1;
+  for (let row = 0; row <= tileSize; row += 1) {
+    const start = toSourcePixel(0, row);
+    const mid = toSourcePixel(middle, row);
+    const end = toSourcePixel(last, row);
+    const ratio = middle / last;
+    const error = Math.hypot(
+      mid[0] - (start[0] + (end[0] - start[0]) * ratio),
+      mid[1] - (start[1] + (end[1] - start[1]) * ratio),
+    );
+    const interpolate = error <= 0.125;
+    if (interpolate) interpolatedRows += 1;
+    else exactRows += 1;
+    cells[row] = [];
+    for (let column = 0; column <= tileSize; column += 1) {
+      let point: [number, number];
+      if (!interpolate) {
+        point =
+          column === 0
+            ? start
+            : column === middle
+              ? mid
+              : column === last
+                ? end
+                : toSourcePixel(column, row);
+      } else if (column <= middle) {
+        const fraction = column / middle;
+        point = [
+          start[0] + (mid[0] - start[0]) * fraction,
+          start[1] + (mid[1] - start[1]) * fraction,
+        ];
+      } else {
+        const fraction = (column - middle) / (last - middle);
+        point = [mid[0] + (end[0] - mid[0]) * fraction, mid[1] + (end[1] - mid[1]) * fraction];
+      }
+      const cellColumn = Math.floor(point[0]);
+      const cellRow = Math.floor(point[1]);
+      cells[row][column] =
+        cellColumn >= 0 && cellColumn < shape[1] && cellRow >= 0 && cellRow < shape[0]
+          ? cellRow * shape[1] + cellColumn
+          : -1;
+    }
+  }
+  assert.ok(
+    interpolatedRows > 0,
+    `fixture should exercise interpolation (${interpolatedRows}/${exactRows})`,
+  );
+  assert.ok(exactRows > 0, "fixture should exercise exact-projection fallback");
+
+  const expectedEdges = new Set<string>();
+  for (let edgeX = 1; edgeX <= tileSize; edgeX += 1) {
+    for (let row = 0; row < tileSize; row += 1) {
+      if (
+        cells[row][edgeX - 1] >= 0 &&
+        cells[row][edgeX] >= 0 &&
+        cells[row][edgeX - 1] !== cells[row][edgeX]
+      ) {
+        expectedEdges.add(`v:${edgeX}:${row}`);
+      }
+    }
+  }
+  for (let row = 0; row < tileSize; row += 1) {
+    for (let column = 0; column < tileSize; column += 1) {
+      if (
+        cells[row][column] >= 0 &&
+        cells[row + 1][column] >= 0 &&
+        cells[row][column] !== cells[row + 1][column]
+      ) {
+        expectedEdges.add(`h:${column}:${row + 1}`);
+      }
+    }
+  }
+  const mercatorBounds = [
+    Number.POSITIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ];
+  const sourcePoint = (column: number, row: number): [number, number] => [
+    affine[0] + column * affine[1],
+    affine[3] + row * affine[5],
+  ];
+  for (let edge = 0; edge < 4; edge += 1) {
+    for (let step = 0; step <= 32; step += 1) {
+      const fraction = step / 32;
+      const [column, row] =
+        edge === 0
+          ? [shape[1] * fraction, 0]
+          : edge === 1
+            ? [shape[1], shape[0] * fraction]
+            : edge === 2
+              ? [shape[1] * (1 - fraction), shape[0]]
+              : [0, shape[0] * (1 - fraction)];
+      const point = toMercator.forward(sourcePoint(column, row));
+      mercatorBounds[0] = Math.min(mercatorBounds[0], point[0]);
+      mercatorBounds[1] = Math.min(mercatorBounds[1], point[1]);
+      mercatorBounds[2] = Math.max(mercatorBounds[2], point[0]);
+      mercatorBounds[3] = Math.max(mercatorBounds[3], point[1]);
+    }
+  }
+  const anchorX = (mercatorBounds[0] + mercatorBounds[2] + worldSize) / (2 * worldSize);
+  const anchorY = (worldSize - mercatorBounds[1] - mercatorBounds[3]) / (2 * worldSize);
+  const actualEdges = new Set<string>();
+  const vertices = webgl.bufferUploads[1];
+  const appendActual = (startX: number, startY: number, endX: number, endY: number): void => {
+    if (Math.abs(startX - endX) < 1e-3) {
+      const x = Math.round((startX + endX) / 2);
+      for (
+        let y = Math.round(Math.min(startY, endY));
+        y < Math.round(Math.max(startY, endY));
+        y += 1
+      ) {
+        actualEdges.add(`v:${x}:${y}`);
+      }
+    } else {
+      const y = Math.round((startY + endY) / 2);
+      for (
+        let x = Math.round(Math.min(startX, endX));
+        x < Math.round(Math.max(startX, endX));
+        x += 1
+      ) {
+        actualEdges.add(`h:${x}:${y}`);
+      }
+    }
+  };
+  for (let offset = 0; offset < vertices.length; offset += 66) {
+    appendActual(
+      (vertices[offset] + anchorX) * tileWorldPixels - tileX * tileSize,
+      (vertices[offset + 1] + anchorY) * tileWorldPixels - tileY * tileSize,
+      (vertices[offset + 22] + anchorX) * tileWorldPixels - tileX * tileSize,
+      (vertices[offset + 23] + anchorY) * tileWorldPixels - tileY * tileSize,
+    );
+  }
+  assert.deepEqual(actualEdges, expectedEdges);
+  handle.remove();
+  (rawLayer as unknown as { onRemove(map: unknown, gl: unknown): void }).onRemove(
+    fake.map,
+    webgl.context,
+  );
+});
+
 test("tile-snapped shader respects cropped transforms and awkward affine origins", async () => {
   const fake = createFakeMap({ bounds: [-180, -85, 180, 85] });
   const handle = addShaderTileSnappedGrid(fake.map, {
@@ -1269,6 +1475,11 @@ test("tile-snapped shader validates sampling inputs and map projection", () => {
   );
   const unsupported = createFakeMap({ projection: "albers" });
   assert.throws(() => addShaderTileSnappedGrid(unsupported.map, valid), GridError);
+  const approximateHandle = addShaderTileSnappedGrid(fake.map, {
+    ...valid,
+    resampling: "gdal-approx",
+  });
+  approximateHandle.remove();
   const handle = addShaderTileSnappedGrid(fake.map, valid);
   assert.equal(handle.renderer, "webgl");
   handle.remove();
