@@ -214,7 +214,7 @@ const tileSnappedGrid = addShaderTileSnappedGrid(map, {
   shape: [rows, columns],
   zoom: 13,
   tileSize: 1024,
-  resampling: "nearest",
+  resampling: "gdal-approx",
 });
 ```
 
@@ -235,17 +235,21 @@ fallback. `maxLines` is opt-in and throws only when the projected WebGL mesh exc
 does not impose a default line cap. `addShaderTilePixelGrid` derives the Web Mercator pixel spacing
 and origin from `zoom` and `tileSize`. The shader handle can update `lineColor`, `lineWidth`,
 `lineOpacity`, `beforeId`, `minzoom`, `maxzoom` and `slot`.
-`addShaderTileSnappedGrid` derives chart-cell transitions from tile-pixel centres using the exact
-affine transform and nearest-neighbour resampling used to render the raster. Pass the rendered
-transform (including any crop), shape, fixed tile zoom and tile size; the map's current zoom is not
-used. Its geometry refreshes for the visible area on map movement and supports Mercator and globe.
+`addShaderTileSnappedGrid` derives chart-cell transitions from tile-pixel centres using the rendered
+affine transform. Pass the rendered transform (including any crop), shape, fixed tile zoom and tile
+size; the map's current zoom is not used. `resampling: "nearest"` (the default) classifies every
+pixel using the exact projection path. `resampling: "gdal-approx"` instead follows GDAL-style row
+approximation: it projects the first, middle and last pixel, interpolates when the midpoint error is
+at most 0.125 source pixels, and otherwise projects the row exactly. The two methods can differ by
+one tile pixel. Its geometry refreshes for the visible area on map movement and supports Mercator and
+globe.
 Mesh generation defaults to a minimum map zoom of `5`, traces at most `120` visible tiles per
 build, and processes rows asynchronously in short time-bounded slices to keep the main thread
-responsive. EPSG:3857 cell lookup uses direct affine scanlines; other CRSs use adaptive row
-interpolation with exact projection near cell boundaries. Traced tiles are retained in a
-least-recently-used cache of up to `240` tiles, and an unchanged visible tile set reuses its merged
-mesh without rebuilding or re-uploading it. Configure the work limits with `minZoom`, `maxTiles`
-and `maxCachedTiles`.
+responsive. In the default nearest mode, EPSG:3857 cell lookup uses direct affine scanlines and
+other CRSs use adaptive row interpolation with exact projection near cell boundaries. Traced tiles
+are retained in a least-recently-used cache of up to `240` tiles, and an unchanged visible tile set
+reuses its merged mesh without rebuilding or re-uploading it. Configure the work limits with
+`minZoom`, `maxTiles` and `maxCachedTiles`.
 
 Shader styling is intentionally limited to solid `#rgb` or `#rrggbb` colors, positive line widths,
 and opacity from 0 to 1. It does not support Mapbox paint expressions, per-line feature properties,

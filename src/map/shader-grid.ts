@@ -129,8 +129,8 @@ export interface ShaderTileSnappedGridOptions extends ShaderGridStyleUpdate, Sha
   zoom: number;
   /** Tile width in pixels. */
   tileSize: number;
-  /** Resampling method. Only nearest-neighbor is currently supported. */
-  resampling?: "nearest";
+  /** Sampling method. Defaults to `"nearest"`; `"gdal-approx"` uses GDAL-style row interpolation. */
+  resampling?: "nearest" | "gdal-approx";
   /** Minimum map zoom at which mesh generation is enabled. Defaults to `5`. */
   minZoom?: number;
   /** Maximum number of visible tiles traced per build. Defaults to `120`. */
@@ -1280,6 +1280,7 @@ const DEFAULT_TILE_SNAPPED_CACHE_SIZE = 240;
 const TILE_TRACE_MAX_ROWS_PER_SLICE = 512;
 const TILE_TRACE_SLICE_BUDGET_MS = 8;
 const TILE_INTERPOLATION_TOLERANCE = 0.001;
+const GDAL_APPROXIMATION_TOLERANCE = 0.125;
 const MERCATOR_WORLD_SIZE = 40_075_016.68557849;
 const MERCATOR_HALF_WORLD = MERCATOR_WORLD_SIZE / 2;
 
@@ -1464,6 +1465,78 @@ function* traceTileSegments(
     spans.push({ start, middle, end, startPoint, middlePoint, endPoint, exact });
   };
   const sampleRow = (row: number, cells: Float64Array): void => {
+    if (options.resampling === "gdal-approx") {
+      const globalY = tileY * size + row;
+      if (globalY < 0 || globalY >= worldSize) {
+        cells.fill(-1);
+        return;
+      }
+
+      const middle = Math.floor(size / 2);
+      const last = size - 1;
+      const startPoint = projectPixel(0, row);
+      const startColumn = columnX * startPoint[0] + columnY * startPoint[1] + columnOffset;
+      const startRow = rowX * startPoint[0] + rowY * startPoint[1] + rowOffset;
+      let middlePoint: [number, number] | undefined;
+      let middleColumn = 0;
+      let middleRow = 0;
+      let endPoint: [number, number] | undefined;
+      let endColumn = 0;
+      let endRow = 0;
+      let interpolate = false;
+      if (last > 1) {
+        middlePoint = projectPixel(middle, row);
+        endPoint = projectPixel(last, row);
+        middleColumn = columnX * middlePoint[0] + columnY * middlePoint[1] + columnOffset;
+        middleRow = rowX * middlePoint[0] + rowY * middlePoint[1] + rowOffset;
+        endColumn = columnX * endPoint[0] + columnY * endPoint[1] + columnOffset;
+        endRow = rowX * endPoint[0] + rowY * endPoint[1] + rowOffset;
+        const ratio = middle / last;
+        const errorColumn = middleColumn - (startColumn + (endColumn - startColumn) * ratio);
+        const errorRow = middleRow - (startRow + (endRow - startRow) * ratio);
+        interpolate = Math.hypot(errorColumn, errorRow) <= GDAL_APPROXIMATION_TOLERANCE;
+      }
+
+      for (let column = 0; column <= size; column += 1) {
+        const globalX = tileX * size + column;
+        if (globalX < 0 || globalX >= worldSize) {
+          cells[column] = -1;
+          continue;
+        }
+
+        let pixelColumn: number;
+        let pixelRow: number;
+        if (!interpolate) {
+          const point =
+            column === 0
+              ? startPoint
+              : column === middle && middlePoint
+                ? middlePoint
+                : column === last && endPoint
+                  ? endPoint
+                  : projectPixel(column, row);
+          pixelColumn = columnX * point[0] + columnY * point[1] + columnOffset;
+          pixelRow = rowX * point[0] + rowY * point[1] + rowOffset;
+        } else if (column <= middle) {
+          const ratio = column / middle;
+          pixelColumn = startColumn + (middleColumn - startColumn) * ratio;
+          pixelRow = startRow + (middleRow - startRow) * ratio;
+        } else {
+          const ratio = (column - middle) / (last - middle);
+          pixelColumn = middleColumn + (endColumn - middleColumn) * ratio;
+          pixelRow = middleRow + (endRow - middleRow) * ratio;
+        }
+
+        const cellColumn = Math.floor(pixelColumn);
+        const cellRow = Math.floor(pixelRow);
+        cells[column] =
+          cellRow >= 0 && cellRow < rows && cellColumn >= 0 && cellColumn < columns
+            ? cellRow * columns + cellColumn
+            : -1;
+      }
+      return;
+    }
+
     if (isMercatorChart) {
       const globalY = tileY * size + row;
       const globalX = tileX * size;
@@ -2362,8 +2435,8 @@ export function addShaderTilePixelGrid(
 }
 
 /**
- * Draw raster cell boundaries at the exact pixel edges produced by a fixed-zoom nearest-neighbour
- * Web Mercator tile render. The supplied affine transform must match the rendered raster.
+ * Draw raster cell boundaries aligned to a fixed-zoom Web Mercator tile render. The supplied
+ * affine transform must match the rendered raster; `resampling` selects the pixel classification.
  */
 export function addShaderTileSnappedGrid(
   map: MapLike,
@@ -2407,8 +2480,12 @@ export function addShaderTileSnappedGrid(
   if (!Number.isSafeInteger(maxCachedTiles) || maxCachedTiles <= 0) {
     throw new GridError("maxCachedTiles must be a positive integer");
   }
-  if (options.resampling !== undefined && options.resampling !== "nearest") {
-    throw new GridError('resampling must be "nearest"');
+  if (
+    options.resampling !== undefined &&
+    options.resampling !== "nearest" &&
+    options.resampling !== "gdal-approx"
+  ) {
+    throw new GridError('resampling must be "nearest" or "gdal-approx"');
   }
   const determinant =
     options.affine_transform[1] * options.affine_transform[5] -
