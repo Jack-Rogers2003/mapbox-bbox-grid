@@ -80,6 +80,50 @@ test("tile-snapped shader swaps the complete visible tile mesh after generation"
   );
 });
 
+test("tile-snapped shader includes all tiles in single-row and single-column views", async () => {
+  const worldSize = 40_075_016.68557849;
+  const halfWorld = worldSize / 2;
+  const options = {
+    crs: "EPSG:3857",
+    affine_transform: [-halfWorld, worldSize / 8, 0, halfWorld, 0, -worldSize / 8] as const,
+    shape: [8, 8] as const,
+    zoom: 1,
+    tileSize: 4,
+    minZoom: 0,
+  };
+  const meshLengthFor = async (bounds: BBox): Promise<number> => {
+    const fake = createFakeMap({ zoom: 1, bounds });
+    const handle = addShaderTileSnappedGrid(fake.map, options);
+    const rawLayer = fake.layers.get("bboxgrid");
+    if (!rawLayer) throw new Error("custom single-row snapped layer missing");
+    const webgl = createFakeWebGLContext();
+    const layer = rawLayer as unknown as {
+      onAdd(map: unknown, gl: unknown): void;
+      onRemove(map: unknown, gl: unknown): void;
+    };
+    layer.onAdd(fake.map, webgl.context);
+    await waitForBufferUploads(webgl.bufferUploads, 2);
+    const meshLength = webgl.bufferUploads[webgl.bufferUploads.length - 1].length;
+    handle.remove();
+    layer.onRemove(fake.map, webgl.context);
+    return meshLength;
+  };
+
+  const leftTile = await meshLengthFor([-180, -85, 0, 0]);
+  const rightTile = await meshLengthFor([0, -85, 180, 0]);
+  const fullRow = await meshLengthFor([-180, -85, 180, 0]);
+  assert.ok(leftTile > 0);
+  assert.ok(rightTile > 0);
+  assert.equal(fullRow, leftTile + rightTile);
+
+  const topTile = await meshLengthFor([-180, 0, 0, 85]);
+  const bottomTile = await meshLengthFor([-180, -85, 0, 0]);
+  const fullColumn = await meshLengthFor([-180, -85, 0, 85]);
+  assert.ok(topTile > 0);
+  assert.ok(bottomTile > 0);
+  assert.equal(fullColumn, topTile + bottomTile);
+});
+
 /** A GeoJSON source recorded by the fake map. */
 interface FakeSource {
   source:

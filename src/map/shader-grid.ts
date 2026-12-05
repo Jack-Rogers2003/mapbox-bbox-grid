@@ -1284,7 +1284,7 @@ const GDAL_APPROXIMATION_TOLERANCE = 0.125;
 const MERCATOR_WORLD_SIZE = 40_075_016.68557849;
 const MERCATOR_HALF_WORLD = MERCATOR_WORLD_SIZE / 2;
 
-/** Return visible tiles nearest the viewport centre, bounded without enumerating the full view. */
+/** Return visible tiles nearest the viewport centre. */
 function visibleTileCoordinates(
   map: MapLike,
   options: ShaderTileSnappedGridOptions,
@@ -1353,33 +1353,19 @@ function visibleTileCoordinates(
     firstTileY,
     Math.min(lastTileY, Math.floor(pixelY((south + north) / 2) / options.tileSize)),
   );
-  const candidates: TileCoordinate[] = [];
-  const viewWidth = lastTileX - firstTileX + 1;
-  const viewHeight = lastTileY - firstTileY + 1;
-  const appendCandidate = (x: number, y: number): void => {
-    if (maxTiles === undefined || candidates.length < maxTiles) {
-      candidates.push([x, y]);
-    }
-  };
-  const maxRadius = Math.max(viewWidth, viewHeight);
-  for (let radius = 0; radius <= maxRadius; radius += 1) {
-    const minX = Math.max(firstTileX, centerX - radius);
-    const maxX = Math.min(lastTileX, centerX + radius);
-    const minY = Math.max(firstTileY, centerY - radius);
-    const maxY = Math.min(lastTileY, centerY + radius);
-    for (let x = minX; x <= maxX; x += 1) {
-      if (minY === centerY - radius) appendCandidate(x, minY);
-      if (maxY !== minY && maxY === centerY + radius) appendCandidate(x, maxY);
-    }
-    for (let y = minY + 1; y < maxY; y += 1) {
-      if (minX === centerX - radius) appendCandidate(minX, y);
-      if (maxX !== minX && maxX === centerX + radius) appendCandidate(maxX, y);
-    }
-    if (maxTiles !== undefined && candidates.length >= maxTiles) {
-      break;
+  const candidates: { tile: TileCoordinate; distance: number }[] = [];
+  for (let y = firstTileY; y <= lastTileY; y += 1) {
+    for (let x = firstTileX; x <= lastTileX; x += 1) {
+      const dx = x - centerX;
+      const dy = y - centerY;
+      candidates.push({ tile: [x, y], distance: dx * dx + dy * dy });
     }
   }
-  return candidates;
+  candidates.sort(
+    (a, b) => a.distance - b.distance || a.tile[1] - b.tile[1] || a.tile[0] - b.tile[0],
+  );
+  const selected = maxTiles === undefined ? candidates : candidates.slice(0, maxTiles);
+  return selected.map(({ tile }) => tile);
 }
 
 /** Trace one tile incrementally, interpolating projected pixel rows where the affine error allows. */
