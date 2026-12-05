@@ -56,12 +56,7 @@ test("tile-snapped trace cache survives removing and recreating a grid", async (
     id: "persistent-tile-snapped-grid",
     crs: "EPSG:3857",
     affine_transform: [
-      -20_037_508.342789244,
-      2_504_688.542786156,
-      0,
-      20_037_508.342789244,
-      0,
-      -2_504_688.542786156,
+      -20_037_508.342789244, 2_504_688.542786156, 0, 20_037_508.342789244, 0, -2_504_688.542786156,
     ] as const,
     shape: [16, 16] as const,
     zoom: 0,
