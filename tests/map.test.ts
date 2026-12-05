@@ -25,6 +25,63 @@ import {
   type ProjectedGridWorker,
 } from "../src/index";
 
+test("tile-snapped grids get unique default ids and accept a custom id", () => {
+  const fake = createFakeMap({ bounds: [-180, -85, 180, 85] });
+  const snappedOptions = {
+    crs: "EPSG:3857",
+    affine_transform: [0, 1, 0, 0, 0, -1] as const,
+    shape: [1, 1] as const,
+    zoom: 0,
+    tileSize: 1,
+    minZoom: 0,
+  };
+  const first = addShaderTileSnappedGrid(fake.map, snappedOptions);
+  const second = addBBoxGrid(fake.map, { bbox: [0, 0, 1, 1], resolution: 1 });
+  const custom = addShaderTileSnappedGrid(fake.map, {
+    ...snappedOptions,
+    id: "custom-snapped-grid",
+  });
+
+  assert.ok(fake.layers.has("bboxgrid"));
+  assert.ok(fake.layers.has("bboxgrid-2"));
+  assert.ok(fake.layers.has("custom-snapped-grid"));
+  first.remove();
+  second.remove();
+  custom.remove();
+});
+
+test("tile-snapped shader publishes each completed tile", async () => {
+  const worldSize = 40_075_016.68557849;
+  const halfWorld = worldSize / 2;
+  const fake = createFakeMap({ zoom: 1, bounds: [-180, -85, 180, 85] });
+  const handle = addShaderTileSnappedGrid(fake.map, {
+    crs: "EPSG:3857",
+    affine_transform: [-halfWorld, worldSize / 8, 0, halfWorld, 0, -worldSize / 8],
+    shape: [8, 8],
+    zoom: 1,
+    tileSize: 4,
+    minZoom: 0,
+  });
+  const rawLayer = fake.layers.get("bboxgrid");
+  if (!rawLayer) throw new Error("custom progressive tile-snapped layer missing");
+  const webgl = createFakeWebGLContext();
+  (rawLayer as unknown as { onAdd(map: unknown, gl: unknown): void }).onAdd(
+    fake.map,
+    webgl.context,
+  );
+
+  await waitForBufferUploads(webgl.bufferUploads, 3);
+  const firstTileLength = webgl.bufferUploads[1].length;
+  const secondTileLength = webgl.bufferUploads[2].length;
+  assert.ok(firstTileLength > 0);
+  assert.ok(secondTileLength > firstTileLength);
+  handle.remove();
+  (rawLayer as unknown as { onRemove(map: unknown, gl: unknown): void }).onRemove(
+    fake.map,
+    webgl.context,
+  );
+});
+
 /** A GeoJSON source recorded by the fake map. */
 interface FakeSource {
   source:
@@ -1188,7 +1245,6 @@ test("tile-snapped gdal-approx uses midpoint-checked source-pixel interpolation"
     tileSize,
     minZoom: 0,
     maxTiles: 1,
-    resampling: "gdal-approx",
   });
   const rawLayer = fake.layers.get("bboxgrid");
   if (!rawLayer) throw new Error("custom GDAL-approx tile-snapped layer missing");
@@ -1223,45 +1279,53 @@ test("tile-snapped gdal-approx uses midpoint-checked source-pixel interpolation"
   };
   const cells: number[][] = [];
   let interpolatedRows = 0;
-  let exactRows = 0;
-  const middle = Math.floor(tileSize / 2);
+  let subdividedRows = 0;
   const last = tileSize - 1;
   for (let row = 0; row <= tileSize; row += 1) {
-    const start = toSourcePixel(0, row);
-    const mid = toSourcePixel(middle, row);
-    const end = toSourcePixel(last, row);
-    const ratio = middle / last;
-    const error = Math.hypot(
-      mid[0] - (start[0] + (end[0] - start[0]) * ratio),
-      mid[1] - (start[1] + (end[1] - start[1]) * ratio),
-    );
-    const interpolate = error <= 0.125;
-    if (interpolate) interpolatedRows += 1;
-    else exactRows += 1;
+    type Pixel = [number, number];
+    const spans: { start: number; end: number; first: Pixel; last: Pixel }[] = [];
+    const appendSpan = (start: number, end: number, first: Pixel, endPixel: Pixel): void => {
+      if (end - start <= 1) {
+        spans.push({ start, end, first, last: endPixel });
+        return;
+      }
+      const middle = start + Math.floor((end - start) / 2);
+      const middlePixel = toSourcePixel(middle, row);
+      const ratio = (middle - start) / (end - start);
+      const error =
+        Math.abs(middlePixel[0] - (first[0] + (endPixel[0] - first[0]) * ratio)) +
+        Math.abs(middlePixel[1] - (first[1] + (endPixel[1] - first[1]) * ratio));
+      if (error > 0.125) {
+        appendSpan(start, middle, first, middlePixel);
+        appendSpan(middle, end, middlePixel, endPixel);
+      } else {
+        spans.push({ start, end, first, last: endPixel });
+      }
+    };
+    if (last > 0) {
+      appendSpan(0, last, toSourcePixel(0, row), toSourcePixel(last, row));
+    }
+    if (spans.some((span) => span.end - span.start > 1)) interpolatedRows += 1;
+    if (spans.length > 1) subdividedRows += 1;
     cells[row] = [];
+    let spanIndex = 0;
     for (let column = 0; column <= tileSize; column += 1) {
       let point: [number, number];
-      if (!interpolate) {
-        point =
-          column === 0
-            ? start
-            : column === middle
-              ? mid
-              : column === last
-                ? end
-                : toSourcePixel(column, row);
-      } else if (column <= middle) {
-        const fraction = column / middle;
-        point = [
-          start[0] + (mid[0] - start[0]) * fraction,
-          start[1] + (mid[1] - start[1]) * fraction,
-        ];
+      if (column === tileSize || last === 0) {
+        point = toSourcePixel(column, row);
       } else {
-        const fraction = (column - middle) / (last - middle);
-        point = [mid[0] + (end[0] - mid[0]) * fraction, mid[1] + (end[1] - mid[1]) * fraction];
+        while (spanIndex < spans.length - 1 && column > spans[spanIndex].end) {
+          spanIndex += 1;
+        }
+        const span = spans[spanIndex];
+        const fraction = (column - span.start) / (span.end - span.start);
+        point = [
+          span.first[0] + (span.last[0] - span.first[0]) * fraction,
+          span.first[1] + (span.last[1] - span.first[1]) * fraction,
+        ];
       }
-      const cellColumn = Math.floor(point[0]);
-      const cellRow = Math.floor(point[1]);
+      const cellColumn = Math.floor(point[0] + 1e-10);
+      const cellRow = Math.floor(point[1] + 1e-10);
       cells[row][column] =
         cellColumn >= 0 && cellColumn < shape[1] && cellRow >= 0 && cellRow < shape[0]
           ? cellRow * shape[1] + cellColumn
@@ -1270,9 +1334,9 @@ test("tile-snapped gdal-approx uses midpoint-checked source-pixel interpolation"
   }
   assert.ok(
     interpolatedRows > 0,
-    `fixture should exercise interpolation (${interpolatedRows}/${exactRows})`,
+    `fixture should exercise interpolation (${interpolatedRows}/${subdividedRows})`,
   );
-  assert.ok(exactRows > 0, "fixture should exercise exact-projection fallback");
+  assert.ok(subdividedRows > 0, "fixture should exercise recursive span subdivision");
 
   const expectedEdges = new Set<string>();
   for (let edgeX = 1; edgeX <= tileSize; edgeX += 1) {
@@ -1411,6 +1475,7 @@ test("tile-snapped shader gates generation below minZoom and caps visible tile w
     shape: [16, 16],
     zoom: 0,
     tileSize: 4,
+    minZoom: 5,
   });
   const gateLayer = lowerZoom.layers.get("bboxgrid");
   if (!gateLayer) throw new Error("custom gated tile-snapped layer missing");

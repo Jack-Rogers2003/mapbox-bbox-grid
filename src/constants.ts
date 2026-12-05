@@ -10,6 +10,15 @@ export const COORD_SCALE = 1e8;
 /** Default id of the map source and layer. */
 export const DEFAULT_LAYER_ID = "bboxgrid";
 
+const layerIdSequences = new WeakMap<object, number>();
+
+/** Return a per-map default layer id that does not collide with another default grid. */
+export function createDefaultLayerId(map: object): string {
+  const sequence = (layerIdSequences.get(map) ?? 0) + 1;
+  layerIdSequences.set(map, sequence);
+  return sequence === 1 ? DEFAULT_LAYER_ID : `${DEFAULT_LAYER_ID}-${sequence}`;
+}
+
 /** Default cap on lines drawn at once in viewport mode. */
 
 /** Default viewport padding, as a fraction of the visible size. */
