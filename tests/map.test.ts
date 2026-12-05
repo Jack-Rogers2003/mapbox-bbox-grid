@@ -140,6 +140,7 @@ interface FakeSource {
 function createFakeMap(
   options: {
     styleLoaded?: boolean;
+    styleJsonLoaded?: boolean;
     bounds?: BBox;
     pixelsPerDegree?: number;
     projection?: string;
@@ -153,7 +154,7 @@ function createFakeMap(
   const contextRestoredListeners = new Set<() => void>();
   const contextLostListeners = new Set<() => void>();
   const log: string[] = [];
-  let loadListener: (() => void) | undefined;
+  const styleLoadListeners = new Set<() => void>();
   let bounds: BBox = options.bounds ?? [-180, -90, 180, 90];
 
   const map: MapLike = {
@@ -198,8 +199,9 @@ function createFakeMap(
       log.push(`moveLayer ${beforeId}`);
     },
     isStyleLoaded: () => options.styleLoaded ?? true,
+    getStyle: () => ((options.styleJsonLoaded ?? options.styleLoaded ?? true) ? {} : undefined),
     once(_type, listener) {
-      loadListener = listener;
+      styleLoadListeners.add(listener);
     },
     on(type, listener) {
       if (type === "webglcontextrestored") {
@@ -252,7 +254,14 @@ function createFakeMap(
     zoomEndListeners,
     contextRestoredListeners,
     contextLostListeners,
-    fireLoad: () => loadListener?.(),
+    fireStyleLoad() {
+      options.styleJsonLoaded = true;
+      const listeners = [...styleLoadListeners];
+      styleLoadListeners.clear();
+      for (const listener of listeners) {
+        listener();
+      }
+    },
     moveTo(next: BBox) {
       bounds = next;
       for (const listener of [...moveEndListeners]) {
@@ -497,12 +506,44 @@ test("adds a source and a line layer immediately when the style is loaded", () =
   assert.ok("line-width" in paint, "default paint kept");
 });
 
-test("waits for load when the style is not ready", () => {
+test("waits for style.load when the style JSON is not ready", () => {
   const fake = createFakeMap({ styleLoaded: false });
   addBBoxGrid(fake.map, { bbox: [0, 0, 1, 1], resolution: 0.5 });
   assert.deepEqual(fake.log, []);
-  fake.fireLoad();
+  fake.fireStyleLoad();
   assert.deepEqual(fake.log, ["addSource", "addLayer"]);
+});
+
+test("adds immediately when style JSON is ready but source tiles are still loading", () => {
+  const fake = createFakeMap({ styleLoaded: false, styleJsonLoaded: true });
+  const handle = addBBoxGrid(fake.map, { bbox: [0, 0, 1, 1], resolution: 0.5 });
+  assert.deepEqual(fake.log, ["addSource", "addLayer"]);
+
+  handle.remove();
+  const replacement = addBBoxGrid(fake.map, {
+    id: "bboxgrid",
+    bbox: [0, 0, 1, 1],
+    resolution: 0.5,
+  });
+  assert.deepEqual(fake.log, [
+    "addSource",
+    "addLayer",
+    "removeLayer",
+    "removeSource",
+    "addSource",
+    "addLayer",
+  ]);
+  replacement.remove();
+});
+
+test("removing before style.load prevents a pending add", () => {
+  const fake = createFakeMap({ styleLoaded: false });
+  const handle = addBBoxGrid(fake.map, { bbox: [0, 0, 1, 1], resolution: 0.5 });
+
+  handle.remove();
+  fake.fireStyleLoad();
+
+  assert.deepEqual(fake.log, []);
 });
 
 test("update reuses the source and swaps resolution for cells", () => {

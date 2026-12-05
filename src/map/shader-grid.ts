@@ -19,7 +19,7 @@ import {
   addProjectedGrid,
   type ProjectedGridOverlayHandle,
 } from "./add-projected-grid";
-import { whenStyleReady } from "./layer";
+import { removeLayerImmediately, whenStyleReady } from "./layer";
 
 type ShaderGridShape = GridSettings &
   ({ resolution: Resolution; cells?: undefined } | { cells: CellCounts; resolution?: undefined });
@@ -874,11 +874,7 @@ function createShaderGrid(
       removed = true;
       map.off("webglcontextlost", handleContextLost);
       map.off("webglcontextrestored", handleContextRestored);
-      whenStyleReady(map, () => {
-        if (map.getLayer(id)) {
-          map.removeLayer(id);
-        }
-      });
+      removeLayerImmediately(map, id);
     },
   };
 
@@ -2119,11 +2115,7 @@ function createProjectedGeometryGrid(
         map.off("zoomend", handleMoveEnd);
         map.off("webglcontextlost", handleContextLost);
         map.off("webglcontextrestored", handleContextRestored);
-        whenStyleReady(map, () => {
-          if (map.getLayer(id)) {
-            map.removeLayer(id);
-          }
-        });
+        removeLayerImmediately(map, id);
       }
     },
   };

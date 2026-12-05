@@ -30,15 +30,42 @@ function isUpdatableSource(source: unknown): source is UpdatableSource {
 }
 
 /**
- * Run `callback` now if the style is loaded, otherwise once the map fires `load`.
+ * Run `callback` once the style JSON is loaded, without waiting for source tiles.
  * @param map - Map to wait on.
  * @param callback - Work that needs a loaded style.
  */
 export function whenStyleReady(map: MapLike, callback: () => void): void {
-  if (map.isStyleLoaded()) {
-    callback();
+  if (hasLoadedStyleJson(map)) {
+    runMapOperation("failed to apply a map operation", callback);
   } else {
-    map.once("load", callback);
+    map.once("style.load", () => runMapOperation("failed to apply a map operation", callback));
+  }
+}
+
+function hasLoadedStyleJson(map: MapLike): boolean {
+  if (map.isStyleLoaded()) {
+    return true;
+  }
+  if (!map.getStyle) {
+    return false;
+  }
+  try {
+    return map.getStyle() !== undefined;
+  } catch (error) {
+    // Mapbox getStyle() throws this until the style JSON itself has loaded.
+    if (error instanceof Error && error.message === "Style is not done loading") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function runMapOperation(description: string, operation: () => void): void {
+  try {
+    operation();
+  } catch (error) {
+    console.error(`mapbox-bbox-grid: ${description}`, error);
+    throw error;
   }
 }
 
@@ -326,12 +353,23 @@ export function setGridVisibility(map: MapLike, id: string, visible: boolean): v
  * @param id - Id shared by the layer and the source.
  */
 export function removeGrid(map: MapLike, id: string): void {
-  if (map.getLayer(id)) {
-    map.removeLayer(id);
-  }
-  if (map.getSource(id)) {
-    map.removeSource(id);
-  }
+  runMapOperation(`failed to remove grid "${id}"`, () => {
+    if (map.getLayer(id)) {
+      map.removeLayer(id);
+    }
+    if (map.getSource(id)) {
+      map.removeSource(id);
+    }
+  });
+}
+
+/** Remove a custom layer immediately if it exists. */
+export function removeLayerImmediately(map: MapLike, id: string): void {
+  runMapOperation(`failed to remove layer "${id}"`, () => {
+    if (map.getLayer(id)) {
+      map.removeLayer(id);
+    }
+  });
 }
 
 /**

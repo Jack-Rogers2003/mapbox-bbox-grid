@@ -211,10 +211,12 @@ export interface MapLike {
   setSlot?(layerId: string, slot?: string | null): unknown;
   /** Move a layer, optionally below another layer. */
   moveLayer?(id: string, beforeId?: string): unknown;
-  /** Whether the current style has finished loading. */
+  /** Whether the current style and its sources are fully loaded. */
   isStyleLoaded(): boolean;
-  /** Run a listener once, when the map first loads. */
-  once(type: "load", listener: () => void): unknown;
+  /** Return the current style JSON when it is available. */
+  getStyle?(): unknown;
+  /** Run a listener once, when the style JSON loads. */
+  once(type: "style.load", listener: () => void): unknown;
   /** Listen for map movement or WebGL context lifecycle events. */
   on(
     type: "moveend" | "zoomend" | "webglcontextlost" | "webglcontextrestored",

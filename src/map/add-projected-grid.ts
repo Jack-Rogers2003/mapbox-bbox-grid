@@ -349,7 +349,7 @@ export function addProjectedGrid(
       removed = true;
       syncListener();
       optionsState.worker?.removeEventListener("message", handleWorkerMessage);
-      whenStyleReady(map, () => removeGrid(map, id));
+      removeGrid(map, id);
     },
   };
 }

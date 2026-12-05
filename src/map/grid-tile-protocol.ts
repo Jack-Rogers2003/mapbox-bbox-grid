@@ -500,7 +500,7 @@ function attachVectorTileLayer(
       isRemoved = true;
       claimed?.delete(layerId);
       onRemove();
-      whenStyleReady(map, () => removeGrid(map, layerId));
+      removeGrid(map, layerId);
     },
   };
   whenStyleReady(map, () => {
