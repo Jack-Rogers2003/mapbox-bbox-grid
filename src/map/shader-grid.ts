@@ -1362,13 +1362,9 @@ function visibleTileCoordinates(
     }
   }
   candidates.sort(
-    (a, b) =>
-      a.distance - b.distance ||
-      a.tile[1] - b.tile[1] ||
-      a.tile[0] - b.tile[0],
+    (a, b) => a.distance - b.distance || a.tile[1] - b.tile[1] || a.tile[0] - b.tile[0],
   );
-  const selected =
-    maxTiles === undefined ? candidates : candidates.slice(0, maxTiles);
+  const selected = maxTiles === undefined ? candidates : candidates.slice(0, maxTiles);
   return selected.map(({ tile }) => tile);
 }
 
