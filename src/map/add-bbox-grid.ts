@@ -1,4 +1,9 @@
-import { DEFAULT_LAYER_ID, DEFAULT_LAYOUT, DEFAULT_PAINT } from "../constants";
+import {
+  createDefaultLayerId,
+  DEFAULT_LAYER_ID,
+  DEFAULT_LAYOUT,
+  DEFAULT_PAINT,
+} from "../constants";
 import { BBoxGrid } from "../core/grid";
 import { GridError } from "../errors";
 import type {
@@ -138,7 +143,7 @@ class BBoxGridLayer implements GridHandle {
    */
   public constructor(map: MapLike, options: AddGridOptions) {
     this.map = map;
-    this.options = { ...options };
+    this.options = { ...options, id: options.id ?? createDefaultLayerId(map) };
     this.current = buildGrid(this.options);
     this.syncListener();
     whenStyleReady(map, () => this.redraw());

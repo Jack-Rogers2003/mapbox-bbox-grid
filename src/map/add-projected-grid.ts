@@ -1,4 +1,9 @@
-import { DEFAULT_LAYER_ID, DEFAULT_LAYOUT, DEFAULT_PAINT } from "../constants";
+import {
+  createDefaultLayerId,
+  DEFAULT_LAYER_ID,
+  DEFAULT_LAYOUT,
+  DEFAULT_PAINT,
+} from "../constants";
 import {
   createProjectedGridFromBoundsFactory,
   fromGeoTransform,
@@ -140,6 +145,7 @@ export function addProjectedGrid(
     }
     resolved = { ...options, resolution: options.resolution };
   }
+  resolved = { ...resolved, id: resolved.id ?? createDefaultLayerId(map) };
   let id = resolved.id ?? DEFAULT_LAYER_ID;
   let optionsState = resolved;
   let generator = createProjectedGridFromBoundsFactory(gridBounds, optionsState);

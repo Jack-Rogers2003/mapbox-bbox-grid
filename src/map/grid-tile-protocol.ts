@@ -1,4 +1,4 @@
-import { DEFAULT_LAYER_ID, DEFAULT_LAYOUT, DEFAULT_PAINT } from "../constants";
+import { createDefaultLayerId, DEFAULT_LAYOUT, DEFAULT_PAINT } from "../constants";
 import { BBoxGrid } from "../core/grid";
 import {
   createProjectedGridFromBoundsFactory,
@@ -540,7 +540,7 @@ export function addVectorGridTileLayer(
   tiles: string | readonly string[],
   options: AddVectorGridTileLayerOptions = {},
 ): GridTileHandle {
-  const layerId = options.id ?? DEFAULT_LAYER_ID;
+  const layerId = options.id ?? createDefaultLayerId(map);
   const tileUrls = typeof tiles === "string" ? [tiles] : [...tiles];
   if (
     tileUrls.length === 0 ||
@@ -619,7 +619,7 @@ export function installGridTileProtocol(host: GridTileProtocolHost): GridTilePro
       handle = attachVectorTileLayer(
         map,
         [`${protocol}://${gridId}/{z}/{x}/{y}.pbf`],
-        id ?? DEFAULT_LAYER_ID,
+        id ?? createDefaultLayerId(map),
         style,
         () => {
           grids.delete(gridId);

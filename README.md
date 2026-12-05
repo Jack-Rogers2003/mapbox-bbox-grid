@@ -237,19 +237,18 @@ and origin from `zoom` and `tileSize`. The shader handle can update `lineColor`,
 `lineOpacity`, `beforeId`, `minzoom`, `maxzoom` and `slot`.
 `addShaderTileSnappedGrid` derives chart-cell transitions from tile-pixel centres using the rendered
 affine transform. Pass the rendered transform (including any crop), shape, fixed tile zoom and tile
-size; the map's current zoom is not used. `resampling: "nearest"` (the default) classifies every
-pixel using the exact projection path. `resampling: "gdal-approx"` instead follows GDAL-style row
-approximation: it projects the first, middle and last pixel, interpolates when the midpoint error is
-at most 0.125 source pixels, and otherwise projects the row exactly. The two methods can differ by
-one tile pixel. Its geometry refreshes for the visible area on map movement and supports Mercator and
-globe.
-Mesh generation defaults to a minimum map zoom of `5`, traces at most `120` visible tiles per
-build, and processes rows asynchronously in short time-bounded slices to keep the main thread
-responsive. In the default nearest mode, EPSG:3857 cell lookup uses direct affine scanlines and
-other CRSs use adaptive row interpolation with exact projection near cell boundaries. Traced tiles
-are retained in a least-recently-used cache of up to `240` tiles, and an unchanged visible tile set
-reuses its merged mesh without rebuilding or re-uploading it. Configure the work limits with
-`minZoom`, `maxTiles` and `maxCachedTiles`.
+size; the map's current zoom does not affect pixel classification. `resampling: "gdal-approx"` is
+the default and matches GDAL's row approximation: a straight line joins the first and last pixel,
+the midpoint checks the summed absolute source-pixel error against `0.125`, and failing spans are
+halved and checked again. Tile seams use the neighboring tile's pixel samples. `resampling: "nearest"`
+classifies every pixel using exact projection and will not match a GDAL-rendered backend. Its geometry
+refreshes for the visible area on map movement and supports Mercator and globe.
+Mesh generation defaults to a minimum map zoom one level below the fixed tile `zoom`, traces all
+visible tiles unless `maxTiles` is explicitly supplied, and processes rows asynchronously in short
+time-bounded slices to keep the main thread responsive. Each tile is uploaded as soon as tracing
+finishes. Traced tiles are retained in a least-recently-used cache of up to `240` tiles, and an
+unchanged visible tile set reuses its merged mesh without rebuilding or re-uploading it. Configure
+the work limits with `minZoom`, `maxTiles` and `maxCachedTiles`.
 
 Shader styling is intentionally limited to solid `#rgb` or `#rrggbb` colors, positive line widths,
 and opacity from 0 to 1. It does not support Mapbox paint expressions, per-line feature properties,

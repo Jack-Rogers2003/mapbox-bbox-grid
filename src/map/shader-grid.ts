@@ -1,5 +1,5 @@
 import proj4 from "proj4";
-import { DEFAULT_LAYER_ID } from "../constants";
+import { createDefaultLayerId, DEFAULT_LAYER_ID } from "../constants";
 import { BBoxGrid } from "../core/grid";
 import { createProjectedGridFromBounds, type GeoTransform } from "../core/projected-grid";
 import { GridError } from "../errors";
@@ -102,7 +102,7 @@ export type ShaderProjectedGridOptions = Omit<
   lineColor?: string;
   lineWidth?: number;
   lineOpacity?: number;
-  /** Fallback renderer for projections other than Mercator and globe. Defaults to `"geojson"`. */
+  /** Fallback renderer for projections other than Mercator and globe. Defaults to "geojson". */
   fallback?: "geojson" | "error";
 };
 
@@ -129,11 +129,13 @@ export interface ShaderTileSnappedGridOptions extends ShaderGridStyleUpdate, Sha
   zoom: number;
   /** Tile width in pixels. */
   tileSize: number;
-  /** Sampling method. Defaults to `"nearest"`; `"gdal-approx"` uses GDAL-style row interpolation. */
+  /** Id used by the custom layer. A unique default is generated for each grid. */
+  id?: string;
+  /** Sampling method. Defaults to `"gdal-approx"`; `"nearest"` projects every pixel exactly. */
   resampling?: "nearest" | "gdal-approx";
-  /** Minimum map zoom at which mesh generation is enabled. Defaults to `5`. */
+  /** Minimum map zoom at which mesh generation is enabled. Defaults to one level below `zoom`. */
   minZoom?: number;
-  /** Maximum number of visible tiles traced per build. Defaults to `120`. */
+  /** Optional maximum number of visible tiles traced per build. Unset means trace all visible tiles. */
   maxTiles?: number;
   /** Maximum number of traced tiles retained in the LRU cache. Defaults to `240`. */
   maxCachedTiles?: number;
@@ -817,7 +819,7 @@ function createShaderGrid(
     maxzoom: options.maxzoom,
     slot: options.slot,
   };
-  const id = options.id ?? DEFAULT_LAYER_ID;
+  const id = options.id ?? createDefaultLayerId(map);
   let removed = false;
   let visible = true;
   let gl: ShaderGl | undefined;
@@ -1274,8 +1276,6 @@ function meshFromWorldSegments(
 type TileCoordinate = readonly [x: number, y: number];
 type WorldSegment = { start: readonly [number, number]; end: readonly [number, number] };
 
-const DEFAULT_TILE_SNAPPED_MIN_ZOOM = 5;
-const DEFAULT_TILE_SNAPPED_MAX_TILES = 120;
 const DEFAULT_TILE_SNAPPED_CACHE_SIZE = 240;
 const TILE_TRACE_MAX_ROWS_PER_SLICE = 512;
 const TILE_TRACE_SLICE_BUDGET_MS = 8;
@@ -1344,7 +1344,7 @@ function visibleTileCoordinates(
     return [];
   }
 
-  const maxTiles = options.maxTiles ?? DEFAULT_TILE_SNAPPED_MAX_TILES;
+  const maxTiles = options.maxTiles;
   const centerX = Math.max(
     firstTileX,
     Math.min(lastTileX, Math.floor(pixelX((west + east) / 2) / options.tileSize)),
@@ -1353,40 +1353,33 @@ function visibleTileCoordinates(
     firstTileY,
     Math.min(lastTileY, Math.floor(pixelY((south + north) / 2) / options.tileSize)),
   );
-  const candidates: { coordinate: TileCoordinate; distance: number }[] = [];
+  const candidates: TileCoordinate[] = [];
   const viewWidth = lastTileX - firstTileX + 1;
   const viewHeight = lastTileY - firstTileY + 1;
   const appendCandidate = (x: number, y: number): void => {
-    candidates.push({ coordinate: [x, y], distance: (x - centerX) ** 2 + (y - centerY) ** 2 });
-  };
-  if (viewWidth * viewHeight <= maxTiles) {
-    for (let y = firstTileY; y <= lastTileY; y += 1) {
-      for (let x = firstTileX; x <= lastTileX; x += 1) {
-        appendCandidate(x, y);
-      }
+    if (maxTiles === undefined || candidates.length < maxTiles) {
+      candidates.push([x, y]);
     }
-  } else {
-    const maxRadius = Math.max(viewWidth, viewHeight);
-    for (let radius = 0; radius <= maxRadius && candidates.length < maxTiles; radius += 1) {
-      const minX = Math.max(firstTileX, centerX - radius);
-      const maxX = Math.min(lastTileX, centerX + radius);
-      const minY = Math.max(firstTileY, centerY - radius);
-      const maxY = Math.min(lastTileY, centerY + radius);
-      for (let x = minX; x <= maxX && candidates.length < maxTiles; x += 1) {
-        if (minY === centerY - radius) appendCandidate(x, minY);
-        if (maxY !== minY && maxY === centerY + radius) appendCandidate(x, maxY);
-      }
-      for (let y = minY + 1; y < maxY && candidates.length < maxTiles; y += 1) {
-        if (minX === centerX - radius) appendCandidate(minX, y);
-        if (maxX !== minX && maxX === centerX + radius) appendCandidate(maxX, y);
-      }
-      if (candidates.length > maxTiles) {
-        candidates.length = maxTiles;
-      }
+  };
+  const maxRadius = Math.max(viewWidth, viewHeight);
+  for (let radius = 0; radius <= maxRadius; radius += 1) {
+    const minX = Math.max(firstTileX, centerX - radius);
+    const maxX = Math.min(lastTileX, centerX + radius);
+    const minY = Math.max(firstTileY, centerY - radius);
+    const maxY = Math.min(lastTileY, centerY + radius);
+    for (let x = minX; x <= maxX; x += 1) {
+      if (minY === centerY - radius) appendCandidate(x, minY);
+      if (maxY !== minY && maxY === centerY + radius) appendCandidate(x, maxY);
+    }
+    for (let y = minY + 1; y < maxY; y += 1) {
+      if (minX === centerX - radius) appendCandidate(minX, y);
+      if (maxX !== minX && maxX === centerX + radius) appendCandidate(maxX, y);
+    }
+    if (maxTiles !== undefined && candidates.length >= maxTiles) {
+      break;
     }
   }
-  candidates.sort((a, b) => a.distance - b.distance);
-  return candidates.map(({ coordinate }) => coordinate);
+  return candidates;
 }
 
 /** Trace one tile incrementally, interpolating projected pixel rows where the affine error allows. */
@@ -1465,37 +1458,58 @@ function* traceTileSegments(
     spans.push({ start, middle, end, startPoint, middlePoint, endPoint, exact });
   };
   const sampleRow = (row: number, cells: Float64Array): void => {
-    if (options.resampling === "gdal-approx") {
+    if ((options.resampling ?? "gdal-approx") === "gdal-approx") {
       const globalY = tileY * size + row;
       if (globalY < 0 || globalY >= worldSize) {
         cells.fill(-1);
         return;
       }
 
-      const middle = Math.floor(size / 2);
       const last = size - 1;
-      const startPoint = projectPixel(0, row);
-      const startColumn = columnX * startPoint[0] + columnY * startPoint[1] + columnOffset;
-      const startRow = rowX * startPoint[0] + rowY * startPoint[1] + rowOffset;
-      let middlePoint: [number, number] | undefined;
-      let middleColumn = 0;
-      let middleRow = 0;
-      let endPoint: [number, number] | undefined;
-      let endColumn = 0;
-      let endRow = 0;
-      let interpolate = false;
-      if (last > 1) {
-        middlePoint = projectPixel(middle, row);
-        endPoint = projectPixel(last, row);
-        middleColumn = columnX * middlePoint[0] + columnY * middlePoint[1] + columnOffset;
-        middleRow = rowX * middlePoint[0] + rowY * middlePoint[1] + rowOffset;
-        endColumn = columnX * endPoint[0] + columnY * endPoint[1] + columnOffset;
-        endRow = rowX * endPoint[0] + rowY * endPoint[1] + rowOffset;
-        const ratio = middle / last;
-        const errorColumn = middleColumn - (startColumn + (endColumn - startColumn) * ratio);
-        const errorRow = middleRow - (startRow + (endRow - startRow) * ratio);
-        interpolate = Math.hypot(errorColumn, errorRow) <= GDAL_APPROXIMATION_TOLERANCE;
+      type SourcePixel = { column: number; row: number };
+      type ApproximationSpan = {
+        start: number;
+        end: number;
+        first: SourcePixel;
+        last: SourcePixel;
+      };
+      const projectSourcePixel = (column: number): SourcePixel => {
+        const point = projectPixel(column, row);
+        return {
+          column: columnX * point[0] + columnY * point[1] + columnOffset,
+          row: rowX * point[0] + rowY * point[1] + rowOffset,
+        };
+      };
+      const spans: ApproximationSpan[] = [];
+      const appendSpan = (
+        start: number,
+        end: number,
+        first: SourcePixel,
+        lastPixel: SourcePixel,
+      ): void => {
+        if (end - start <= 1) {
+          spans.push({ start, end, first, last: lastPixel });
+          return;
+        }
+        const middle = start + Math.floor((end - start) / 2);
+        const middlePixel = projectSourcePixel(middle);
+        const ratio = (middle - start) / (end - start);
+        const error =
+          Math.abs(
+            middlePixel.column - (first.column + (lastPixel.column - first.column) * ratio),
+          ) + Math.abs(middlePixel.row - (first.row + (lastPixel.row - first.row) * ratio));
+        if (error > GDAL_APPROXIMATION_TOLERANCE) {
+          appendSpan(start, middle, first, middlePixel);
+          appendSpan(middle, end, middlePixel, lastPixel);
+        } else {
+          spans.push({ start, end, first, last: lastPixel });
+        }
+      };
+      if (last > 0) {
+        appendSpan(0, last, projectSourcePixel(0), projectSourcePixel(last));
       }
+
+      let spanIndex = 0;
 
       for (let column = 0; column <= size; column += 1) {
         const globalX = tileX * size + column;
@@ -1506,29 +1520,22 @@ function* traceTileSegments(
 
         let pixelColumn: number;
         let pixelRow: number;
-        if (!interpolate) {
-          const point =
-            column === 0
-              ? startPoint
-              : column === middle && middlePoint
-                ? middlePoint
-                : column === last && endPoint
-                  ? endPoint
-                  : projectPixel(column, row);
-          pixelColumn = columnX * point[0] + columnY * point[1] + columnOffset;
-          pixelRow = rowX * point[0] + rowY * point[1] + rowOffset;
-        } else if (column <= middle) {
-          const ratio = column / middle;
-          pixelColumn = startColumn + (middleColumn - startColumn) * ratio;
-          pixelRow = startRow + (middleRow - startRow) * ratio;
+        if (column === size || last === 0) {
+          const point = projectSourcePixel(column);
+          pixelColumn = point.column;
+          pixelRow = point.row;
         } else {
-          const ratio = (column - middle) / (last - middle);
-          pixelColumn = middleColumn + (endColumn - middleColumn) * ratio;
-          pixelRow = middleRow + (endRow - middleRow) * ratio;
+          while (spanIndex < spans.length - 1 && column > spans[spanIndex].end) {
+            spanIndex += 1;
+          }
+          const span = spans[spanIndex];
+          const ratio = (column - span.start) / (span.end - span.start);
+          pixelColumn = span.first.column + (span.last.column - span.first.column) * ratio;
+          pixelRow = span.first.row + (span.last.row - span.first.row) * ratio;
         }
 
-        const cellColumn = Math.floor(pixelColumn);
-        const cellRow = Math.floor(pixelRow);
+        const cellColumn = Math.floor(pixelColumn + 1e-10);
+        const cellRow = Math.floor(pixelRow + 1e-10);
         cells[column] =
           cellRow >= 0 && cellRow < rows && cellColumn >= 0 && cellColumn < columns
             ? cellRow * columns + cellColumn
@@ -1713,9 +1720,10 @@ function buildTileSnappedMesh(
   cache: Map<string, Float32Array>,
   previousTileSet: { key: string; mesh: ProjectedGridMesh } | undefined,
   saveTileSet: (key: string, mesh: ProjectedGridMesh) => void,
+  publishMesh: (mesh: ProjectedGridMesh) => void,
   isCancelled: () => boolean,
 ): Promise<ProjectedGridMesh> {
-  const minZoom = options.minZoom ?? DEFAULT_TILE_SNAPPED_MIN_ZOOM;
+  const minZoom = options.minZoom ?? Math.max(0, options.zoom - 1);
   if ((map.getZoom?.() ?? minZoom) < minZoom || isCancelled()) {
     return Promise.resolve({ vertices: new Float32Array(0), anchor, globeAnchor });
   }
@@ -1730,6 +1738,17 @@ function buildTileSnappedMesh(
   let generator: Generator<void, WorldSegment[], void> | undefined;
   let tracingTile: TileCoordinate | undefined;
   let rowsInSlice = 0;
+  let latestMesh: ProjectedGridMesh = { vertices: new Float32Array(0), anchor, globeAnchor };
+  const mergedMesh = (): ProjectedGridMesh => {
+    const vertices = new Float32Array(tileVertices.reduce((count, tile) => count + tile.length, 0));
+    let offset = 0;
+    for (const tile of tileVertices) {
+      vertices.set(tile, offset);
+      offset += tile.length;
+    }
+    latestMesh = { vertices, anchor, globeAnchor };
+    return latestMesh;
+  };
 
   return new Promise((resolve, reject) => {
     const processSlice = (): void => {
@@ -1754,6 +1773,7 @@ function buildTileSnappedMesh(
               cache.delete(key);
               cache.set(key, cached);
               tileVertices.push(cached);
+              publishMesh(mergedMesh());
               tileIndex += 1;
               continue;
             }
@@ -1776,6 +1796,7 @@ function buildTileSnappedMesh(
               cache.delete(leastRecentlyUsed);
             }
             tileVertices.push(tileGeometry);
+            publishMesh(mergedMesh());
             generator = undefined;
             tracingTile = undefined;
             tileIndex += 1;
@@ -1784,15 +1805,7 @@ function buildTileSnappedMesh(
           }
         }
         if (tileIndex >= coordinates.length) {
-          const vertices = new Float32Array(
-            tileVertices.reduce((count, tile) => count + tile.length, 0),
-          );
-          let offset = 0;
-          for (const tile of tileVertices) {
-            vertices.set(tile, offset);
-            offset += tile.length;
-          }
-          const mesh = { vertices, anchor, globeAnchor };
+          const mesh = latestMesh;
           if (!isCancelled()) {
             saveTileSet(tileSetKey, mesh);
           }
@@ -1984,7 +1997,9 @@ function createProjectedGeometryGrid(
   vertices: Float32Array,
   anchor: readonly [number, number],
   globeAnchor: readonly [number, number, number],
-  refreshMesh?: () => ProjectedGridMesh | Promise<ProjectedGridMesh>,
+  refreshMesh?: (
+    publishMesh: (mesh: ProjectedGridMesh) => void,
+  ) => ProjectedGridMesh | Promise<ProjectedGridMesh>,
   cancelRefresh?: () => void,
 ): ShaderGridHandle {
   const style: Required<ShaderGridStyleUpdate> = {
@@ -2000,7 +2015,7 @@ function createProjectedGeometryGrid(
     maxzoom: options.maxzoom,
     slot: options.slot,
   };
-  const id = options.id ?? DEFAULT_LAYER_ID;
+  const id = options.id ?? createDefaultLayerId(map);
   let removed = false;
   let visible = true;
   let gl: ShaderGl | undefined;
@@ -2050,7 +2065,11 @@ function createProjectedGeometryGrid(
     }
     refreshInProgress = true;
     Promise.resolve()
-      .then(refreshMesh)
+      .then(() =>
+        refreshMesh((partialMesh) => {
+          if (!removed) uploadMesh(partialMesh);
+        }),
+      )
       .then((nextMesh) => {
         if (!removed) {
           uploadMesh(nextMesh);
@@ -2265,6 +2284,7 @@ function createProjectedGeometryGrid(
 
 /** Draw a geographic grid as a fragment-shader pattern over the Mercator world. */
 export function addShaderBBoxGrid(map: MapLike, options: ShaderGridOptions): ShaderGridHandle {
+  options = { ...options, id: options.id ?? createDefaultLayerId(map) };
   const shapeOptions =
     options.cells !== undefined
       ? {
@@ -2336,6 +2356,7 @@ export function addShaderProjectedGrid(
   bounds: ProjectedBounds,
   options: ShaderProjectedGridOptions,
 ): ShaderGridHandle {
+  options = { ...options, id: options.id ?? createDefaultLayerId(map) };
   if (!Array.isArray(bounds) || bounds.length !== 4) {
     throw new GridError("projected bounds must contain four coordinates");
   }
@@ -2442,6 +2463,7 @@ export function addShaderTileSnappedGrid(
   map: MapLike,
   options: ShaderTileSnappedGridOptions,
 ): ShaderGridHandle {
+  options = { ...options, id: options.id ?? createDefaultLayerId(map) };
   if (
     typeof options.crs !== "string" ||
     options.crs.length === 0 ||
@@ -2468,13 +2490,13 @@ export function addShaderTileSnappedGrid(
   ) {
     throw new GridError("zoom must be a non-negative integer and tileSize a positive integer");
   }
-  const minZoom = options.minZoom ?? DEFAULT_TILE_SNAPPED_MIN_ZOOM;
-  const maxTiles = options.maxTiles ?? DEFAULT_TILE_SNAPPED_MAX_TILES;
+  const minZoom = options.minZoom ?? Math.max(0, options.zoom - 1);
+  const maxTiles = options.maxTiles;
   const maxCachedTiles = options.maxCachedTiles ?? DEFAULT_TILE_SNAPPED_CACHE_SIZE;
   if (!Number.isFinite(minZoom) || minZoom < 0) {
     throw new GridError("minZoom must be a non-negative finite number");
   }
-  if (!Number.isSafeInteger(maxTiles) || maxTiles <= 0) {
+  if (maxTiles !== undefined && (!Number.isSafeInteger(maxTiles) || maxTiles <= 0)) {
     throw new GridError("maxTiles must be a positive integer");
   }
   if (!Number.isSafeInteger(maxCachedTiles) || maxCachedTiles <= 0) {
@@ -2565,7 +2587,7 @@ export function addShaderTileSnappedGrid(
     emptyMesh.vertices,
     emptyMesh.anchor,
     emptyMesh.globeAnchor,
-    () =>
+    (publishMesh) =>
       buildTileSnappedMesh(
         map,
         options,
@@ -2578,6 +2600,7 @@ export function addShaderTileSnappedGrid(
         (key, mesh) => {
           previousTileSet = { key, mesh };
         },
+        publishMesh,
         () => cancelled,
       ),
     () => {
