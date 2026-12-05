@@ -246,9 +246,11 @@ refreshes for the visible area on map movement and supports Mercator and globe.
 Mesh generation defaults to a minimum map zoom one level below the fixed tile `zoom`, traces all
 visible tiles unless `maxTiles` is explicitly supplied, and processes rows asynchronously in short
 time-bounded slices to keep the main thread responsive. Each tile is uploaded as soon as tracing
-finishes. Traced tiles are retained in a least-recently-used cache of up to `240` tiles, and an
-unchanged visible tile set reuses its merged mesh without rebuilding or re-uploading it. Configure
-the work limits with `minZoom`, `maxTiles` and `maxCachedTiles`.
+finishes. Traced tiles are retained in a per-map least-recently-used cache shared across snapped
+grids, up to `240` tiles by default. The cache survives overlay removal and recreation, while
+different raster/grid definitions use separate entries. An unchanged visible tile set also reuses
+its merged mesh without rebuilding or re-uploading it. Configure the work limits with `minZoom`,
+`maxTiles` and `maxCachedTiles`.
 
 Shader styling is intentionally limited to solid `#rgb` or `#rrggbb` colors, positive line widths,
 and opacity from 0 to 1. It does not support Mapbox paint expressions, per-line feature properties,

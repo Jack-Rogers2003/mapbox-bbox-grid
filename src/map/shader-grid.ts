@@ -137,7 +137,7 @@ export interface ShaderTileSnappedGridOptions extends ShaderGridStyleUpdate, Sha
   minZoom?: number;
   /** Optional maximum number of visible tiles traced per build. Unset means trace all visible tiles. */
   maxTiles?: number;
-  /** Maximum number of traced tiles retained in the LRU cache. Defaults to `240`. */
+  /** Maximum traced tiles retained in the per-map LRU cache. Defaults to `240`. */
   maxCachedTiles?: number;
 }
 
@@ -1273,12 +1273,22 @@ type TileCoordinate = readonly [x: number, y: number];
 type WorldSegment = { start: readonly [number, number]; end: readonly [number, number] };
 
 const DEFAULT_TILE_SNAPPED_CACHE_SIZE = 240;
+const tileSnappedCaches = new WeakMap<MapLike, Map<string, Float32Array>>();
 const TILE_TRACE_MAX_ROWS_PER_SLICE = 512;
 const TILE_TRACE_SLICE_BUDGET_MS = 8;
 const TILE_INTERPOLATION_TOLERANCE = 0.001;
 const GDAL_APPROXIMATION_TOLERANCE = 0.125;
 const MERCATOR_WORLD_SIZE = 40_075_016.68557849;
 const MERCATOR_HALF_WORLD = MERCATOR_WORLD_SIZE / 2;
+
+function getTileSnappedCache(map: MapLike): Map<string, Float32Array> {
+  let cache = tileSnappedCaches.get(map);
+  if (!cache) {
+    cache = new Map<string, Float32Array>();
+    tileSnappedCaches.set(map, cache);
+  }
+  return cache;
+}
 
 /** Return visible tiles nearest the viewport centre. */
 function visibleTileCoordinates(
@@ -1699,6 +1709,7 @@ function buildTileSnappedMesh(
   chartBounds: readonly [minX: number, minY: number, maxX: number, maxY: number],
   anchor: readonly [number, number],
   globeAnchor: readonly [number, number, number],
+  cacheNamespace: string,
   cache: Map<string, Float32Array>,
   previousTileSet: { key: string; mesh: ProjectedGridMesh } | undefined,
   saveTileSet: (key: string, mesh: ProjectedGridMesh) => void,
@@ -1747,7 +1758,7 @@ function buildTileSnappedMesh(
         ) {
           if (!generator) {
             const coordinate = coordinates[tileIndex];
-            const key = `${coordinate[0]}/${coordinate[1]}`;
+            const key = `${cacheNamespace}:${coordinate[0]}/${coordinate[1]}`;
             const cached = cache.get(key);
             if (cached) {
               cache.delete(key);
@@ -1764,7 +1775,7 @@ function buildTileSnappedMesh(
             if (!tracingTile) {
               throw new GridError("tile tracing completed without an active tile");
             }
-            const key = `${tracingTile[0]}/${tracingTile[1]}`;
+            const key = `${cacheNamespace}:${tracingTile[0]}/${tracingTile[1]}`;
             const tileGeometry = meshFromWorldSegments(result.value, anchor).vertices;
             cache.set(key, tileGeometry);
             while (cache.size > cacheSize) {
@@ -2554,7 +2565,15 @@ export function addShaderTileSnappedGrid(
     (MERCATOR_WORLD_SIZE - minY - maxY) / (2 * MERCATOR_WORLD_SIZE),
   ];
   const emptyMesh = meshFromWorldSegments([], fixedAnchor);
-  const cache = new Map<string, Float32Array>();
+  const cacheNamespace = JSON.stringify([
+    options.crs,
+    options.affine_transform,
+    options.shape,
+    options.zoom,
+    options.tileSize,
+    options.resampling ?? "gdal-approx",
+  ]);
+  const cache = getTileSnappedCache(map);
   let previousTileSet: { key: string; mesh: ProjectedGridMesh } | undefined;
   return createProjectedGeometryGrid(
     map,
@@ -2570,6 +2589,7 @@ export function addShaderTileSnappedGrid(
         chartBounds,
         emptyMesh.anchor,
         emptyMesh.globeAnchor,
+        cacheNamespace,
         cache,
         previousTileSet,
         (key, mesh) => {
@@ -2580,7 +2600,6 @@ export function addShaderTileSnappedGrid(
       ),
     () => {
       cancelled = true;
-      cache.clear();
       previousTileSet = undefined;
     },
   );

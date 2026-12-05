@@ -1,5 +1,5 @@
 import proj4 from "proj4";
-import { assert, test } from "vitest";
+import { assert, test, vi } from "vitest";
 import type {
   AddGridOptions,
   BBox,
@@ -48,6 +48,58 @@ test("tile-snapped grids get unique default ids and accept a custom id", () => {
   first.remove();
   second.remove();
   custom.remove();
+});
+
+test("tile-snapped trace cache survives removing and recreating a grid", async () => {
+  const fake = createFakeMap({ bounds: [-180, -85, 180, 85] });
+  const options = {
+    id: "persistent-tile-snapped-grid",
+    crs: "EPSG:3857",
+    affine_transform: [
+      -20_037_508.342789244, 2_504_688.542786156, 0, 20_037_508.342789244, 0, -2_504_688.542786156,
+    ] as const,
+    shape: [16, 16] as const,
+    zoom: 0,
+    tileSize: 16,
+  };
+  let clock = 0;
+  const performanceSpy = vi.spyOn(globalThis.performance, "now").mockImplementation(() => {
+    clock += 10;
+    return clock;
+  });
+
+  const buildGrid = async (): Promise<{ traceClockCalls: number; mesh: number[] }> => {
+    const handle = addShaderTileSnappedGrid(fake.map, options);
+    const rawLayer = fake.layers.get("persistent-tile-snapped-grid");
+    if (!rawLayer) throw new Error("custom persistent tile-snapped layer missing");
+    const layer = rawLayer as unknown as {
+      onAdd(map: unknown, gl: unknown): void;
+      onRemove(map: unknown, gl: unknown): void;
+    };
+    const webgl = createFakeWebGLContext();
+    const callsBeforeBuild = performanceSpy.mock.calls.length;
+    layer.onAdd(fake.map, webgl.context);
+    await waitForBufferUploads(webgl.bufferUploads, 2);
+    const result = {
+      traceClockCalls: performanceSpy.mock.calls.length - callsBeforeBuild,
+      mesh: webgl.bufferUploads[1],
+    };
+    handle.remove();
+    layer.onRemove(fake.map, webgl.context);
+    return result;
+  };
+
+  try {
+    const first = await buildGrid();
+    const recreated = await buildGrid();
+    assert.ok(
+      first.traceClockCalls > recreated.traceClockCalls,
+      "recreating the same grid reuses cached tile geometry",
+    );
+    assert.deepEqual(recreated.mesh, first.mesh);
+  } finally {
+    performanceSpy.mockRestore();
+  }
 });
 
 test("tile-snapped shader swaps the complete visible tile mesh after generation", async () => {
