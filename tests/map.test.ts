@@ -50,7 +50,7 @@ test("tile-snapped grids get unique default ids and accept a custom id", () => {
   custom.remove();
 });
 
-test("tile-snapped shader publishes each completed tile", async () => {
+test("tile-snapped shader swaps the complete visible tile mesh after generation", async () => {
   const worldSize = 40_075_016.68557849;
   const halfWorld = worldSize / 2;
   const fake = createFakeMap({ zoom: 1, bounds: [-180, -85, 180, 85] });
@@ -70,11 +70,9 @@ test("tile-snapped shader publishes each completed tile", async () => {
     webgl.context,
   );
 
-  await waitForBufferUploads(webgl.bufferUploads, 3);
-  const firstTileLength = webgl.bufferUploads[1].length;
-  const secondTileLength = webgl.bufferUploads[2].length;
-  assert.ok(firstTileLength > 0);
-  assert.ok(secondTileLength > firstTileLength);
+  await waitForBufferUploads(webgl.bufferUploads, 2);
+  assert.equal(webgl.bufferUploads.length, 2);
+  assert.ok(webgl.bufferUploads[1].length > 0);
   handle.remove();
   (rawLayer as unknown as { onRemove(map: unknown, gl: unknown): void }).onRemove(
     fake.map,

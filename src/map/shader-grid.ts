@@ -1738,7 +1738,6 @@ function buildTileSnappedMesh(
   let generator: Generator<void, WorldSegment[], void> | undefined;
   let tracingTile: TileCoordinate | undefined;
   let rowsInSlice = 0;
-  let latestMesh: ProjectedGridMesh = { vertices: new Float32Array(0), anchor, globeAnchor };
   const mergedMesh = (): ProjectedGridMesh => {
     const vertices = new Float32Array(tileVertices.reduce((count, tile) => count + tile.length, 0));
     let offset = 0;
@@ -1746,8 +1745,7 @@ function buildTileSnappedMesh(
       vertices.set(tile, offset);
       offset += tile.length;
     }
-    latestMesh = { vertices, anchor, globeAnchor };
-    return latestMesh;
+    return { vertices, anchor, globeAnchor };
   };
 
   return new Promise((resolve, reject) => {
@@ -1773,7 +1771,6 @@ function buildTileSnappedMesh(
               cache.delete(key);
               cache.set(key, cached);
               tileVertices.push(cached);
-              publishMesh(mergedMesh());
               tileIndex += 1;
               continue;
             }
@@ -1796,7 +1793,6 @@ function buildTileSnappedMesh(
               cache.delete(leastRecentlyUsed);
             }
             tileVertices.push(tileGeometry);
-            publishMesh(mergedMesh());
             generator = undefined;
             tracingTile = undefined;
             tileIndex += 1;
@@ -1805,9 +1801,10 @@ function buildTileSnappedMesh(
           }
         }
         if (tileIndex >= coordinates.length) {
-          const mesh = latestMesh;
+          const mesh = mergedMesh();
           if (!isCancelled()) {
             saveTileSet(tileSetKey, mesh);
+            publishMesh(mesh);
           }
           resolve(mesh);
         } else {
