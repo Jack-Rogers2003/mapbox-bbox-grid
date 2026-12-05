@@ -193,7 +193,10 @@ export interface MapLike {
   /** Remove a source by id. */
   removeSource(id: string): unknown;
   /** Add a layer, optionally below `beforeId`. */
-  addLayer(layer: Record<string, unknown>, beforeId?: string): unknown;
+  addLayer(
+    layer: Record<string, unknown> | { id: string; type: string },
+    beforeId?: string,
+  ): unknown;
   /** Look up a layer by id. */
   getLayer(id: string): unknown;
   /** Remove a layer by id. */

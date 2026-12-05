@@ -133,7 +133,7 @@ function createFakeMap(
     },
     addLayer(layer) {
       log.push("addLayer");
-      layers.set(String(layer.id), layer);
+      layers.set(String(layer.id), { ...layer });
     },
     getLayer: (id) => layers.get(id),
     removeLayer(id) {
