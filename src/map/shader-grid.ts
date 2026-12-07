@@ -144,6 +144,7 @@ export interface ShaderTileSnappedGridOptions extends ShaderGridStyleUpdate, Sha
 interface ShaderResources {
   program: object;
   buffer: object;
+  tileBuffer: object;
   position: number;
   other: number;
   side: number;
@@ -152,6 +153,11 @@ interface ShaderResources {
   grid: number;
   matrix: object;
   globeMatrix: object;
+  tile: object;
+  anchor: object;
+  tileMode: object;
+  gridOrigin: object;
+  projectedGrid: object;
   transition: object;
   viewport: object;
   bbox: object;
@@ -239,6 +245,7 @@ interface ShaderGl {
   disableVertexAttribArray(index: number): void;
   uniformMatrix4fv(location: object, transpose: boolean, value: Float32Array): void;
   uniform4f(location: object, x: number, y: number, z: number, w: number): void;
+  uniform3f(location: object, x: number, y: number, z: number): void;
   uniform2f(location: object, x: number, y: number): void;
   uniform1i(location: object, value: number): void;
   uniform1f(location: object, value: number): void;
@@ -262,6 +269,9 @@ attribute vec3 a_globe_other;
 attribute vec2 a_grid;
 uniform mat4 u_matrix;
 uniform mat4 u_globe_matrix;
+uniform vec3 u_tile;
+uniform vec2 u_anchor;
+uniform float u_tile_mode;
 uniform float u_transition;
 uniform float u_line_width;
 uniform vec2 u_viewport;
@@ -273,6 +283,12 @@ void main() {
   vec4 globePosition = u_globe_matrix * vec4(a_globe_pos, 1.0);
   vec4 mercatorOther = u_matrix * vec4(a_other, 0.0, 1.0);
   vec4 globeOther = u_globe_matrix * vec4(a_globe_other, 1.0);
+  if (u_tile_mode > 0.5) {
+    vec2 tilePosition = (a_pos + u_anchor) * u_tile.z - u_tile.xy;
+    vec2 tileOther = (a_other + u_anchor) * u_tile.z - u_tile.xy;
+    mercatorPosition = vec4(tilePosition.x * 2.0 - 1.0, 1.0 - tilePosition.y * 2.0, 0.0, 1.0);
+    mercatorOther = vec4(tileOther.x * 2.0 - 1.0, 1.0 - tileOther.y * 2.0, 0.0, 1.0);
+  }
   vec4 position = mix(globePosition, mercatorPosition, u_transition);
   vec4 other = mix(globeOther, mercatorOther, u_transition);
   vec2 direction = (other.xy / max(other.w, 0.000001) - position.xy / max(position.w, 0.000001)) * u_viewport;
@@ -296,6 +312,9 @@ uniform float u_opacity;
 uniform vec4 u_globe_clipping_plane;
 uniform float u_globe_clipping_active;
 uniform float u_transition;
+uniform float u_tile_mode;
+uniform vec2 u_grid_origin;
+uniform int u_projected_grid;
 varying vec2 v_grid;
 varying vec3 v_globe;
 
@@ -309,6 +328,16 @@ float lineCoverage(float coordinate) {
 void main() {
   float xCoordinate = v_grid.x;
   float yCoordinate = v_grid.y;
+  if (u_tile_mode > 0.5) {
+    if (u_projected_grid == 1) {
+      xCoordinate = (v_grid.x - 0.5) * 40075016.68557849 - u_grid_origin.x;
+      yCoordinate = (0.5 - v_grid.y) * 40075016.68557849 - u_grid_origin.y;
+    } else {
+      xCoordinate = (v_grid.x - 0.5) * 360.0 - u_grid_origin.x;
+      float mercatorY = (0.5 - v_grid.y) * 6.28318530718;
+      yCoordinate = degrees(2.0 * atan(exp(mercatorY)) - 1.57079632679) - u_grid_origin.y;
+    }
+  }
   float inside = step(u_bbox.x, xCoordinate) * step(xCoordinate, u_bbox.z)
     * step(u_bbox.y, yCoordinate) * step(yCoordinate, u_bbox.w);
   float vertical = lineCoverage(xCoordinate / u_steps.x + u_origin.x);
@@ -397,6 +426,9 @@ in vec3 a_globe_other;
 in vec2 a_grid;
 uniform mat4 u_matrix;
 uniform mat4 u_globe_matrix;
+uniform vec3 u_tile;
+uniform vec2 u_anchor;
+uniform float u_tile_mode;
 uniform float u_transition;
 uniform float u_line_width;
 uniform vec2 u_viewport;
@@ -408,6 +440,12 @@ void main() {
   vec4 globePosition = u_globe_matrix * vec4(a_globe_pos, 1.0);
   vec4 mercatorOther = u_matrix * vec4(a_other, 0.0, 1.0);
   vec4 globeOther = u_globe_matrix * vec4(a_globe_other, 1.0);
+  if (u_tile_mode > 0.5) {
+    vec2 tilePosition = (a_pos + u_anchor) * u_tile.z - u_tile.xy;
+    vec2 tileOther = (a_other + u_anchor) * u_tile.z - u_tile.xy;
+    mercatorPosition = vec4(tilePosition.x * 2.0 - 1.0, 1.0 - tilePosition.y * 2.0, 0.0, 1.0);
+    mercatorOther = vec4(tileOther.x * 2.0 - 1.0, 1.0 - tileOther.y * 2.0, 0.0, 1.0);
+  }
   vec4 position = mix(globePosition, mercatorPosition, u_transition);
   vec4 other = mix(globeOther, mercatorOther, u_transition);
   vec2 direction = (other.xy / max(other.w, 0.000001) - position.xy / max(position.w, 0.000001)) * u_viewport;
@@ -425,6 +463,9 @@ uniform vec2 u_origin;
 uniform vec4 u_globe_clipping_plane;
 uniform float u_globe_clipping_active;
 uniform float u_transition;
+uniform float u_tile_mode;
+uniform vec2 u_grid_origin;
+uniform int u_projected_grid;
 uniform int u_edge_borders;
 uniform vec4 u_color;
 uniform float u_line_width;
@@ -467,6 +508,11 @@ function createResources(gl: ShaderGl, quad: Float32Array): ShaderResources {
     const grid = gl.getAttribLocation(program, "a_grid");
     const matrix = gl.getUniformLocation(program, "u_matrix");
     const globeMatrix = gl.getUniformLocation(program, "u_globe_matrix");
+    const tile = gl.getUniformLocation(program, "u_tile");
+    const anchor = gl.getUniformLocation(program, "u_anchor");
+    const tileMode = gl.getUniformLocation(program, "u_tile_mode");
+    const gridOrigin = gl.getUniformLocation(program, "u_grid_origin");
+    const projectedGrid = gl.getUniformLocation(program, "u_projected_grid");
     const transition = gl.getUniformLocation(program, "u_transition");
     const viewport = gl.getUniformLocation(program, "u_viewport");
     const bbox = gl.getUniformLocation(program, "u_bbox");
@@ -487,6 +533,11 @@ function createResources(gl: ShaderGl, quad: Float32Array): ShaderResources {
       grid < 0 ||
       !matrix ||
       !globeMatrix ||
+      !tile ||
+      !anchor ||
+      !tileMode ||
+      !gridOrigin ||
+      !projectedGrid ||
       !transition ||
       !viewport ||
       !bbox ||
@@ -507,9 +558,17 @@ function createResources(gl: ShaderGl, quad: Float32Array): ShaderResources {
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+    const tileBuffer = gl.createBuffer();
+    if (!tileBuffer) {
+      gl.deleteBuffer(buffer);
+      throw new GridError("WebGL could not allocate a draped grid buffer");
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, tileBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(6 * 13), gl.STATIC_DRAW);
     return {
       program,
       buffer,
+      tileBuffer,
       position,
       other,
       side,
@@ -518,6 +577,11 @@ function createResources(gl: ShaderGl, quad: Float32Array): ShaderResources {
       grid,
       matrix,
       globeMatrix,
+      tile,
+      anchor,
+      tileMode,
+      gridOrigin,
+      projectedGrid,
       transition,
       viewport,
       bbox,
@@ -637,6 +701,47 @@ function matrixRelativeToAnchor(
 
 const GLOBE_RADIUS = 8192 / (2 * Math.PI);
 const WORLD_SIZE = 40_075_016.68557849;
+
+type DrapedTileId = { z: number; x: number; y: number };
+
+/** Fill a two-triangle tile quad carrying normalized Mercator coordinates. */
+function fillDrapedTileVertices(
+  vertices: Float32Array,
+  tile: DrapedTileId,
+  anchor: readonly [number, number],
+): void {
+  const scale = 2 ** tile.z;
+  const west = tile.x / scale;
+  const east = (tile.x + 1) / scale;
+  const north = tile.y / scale;
+  const south = (tile.y + 1) / scale;
+  const corners: readonly (readonly [number, number])[] = [
+    [west, north],
+    [east, north],
+    [west, south],
+    [east, south],
+  ];
+  const order = [0, 1, 2, 1, 3, 2];
+  let offset = 0;
+  for (const cornerIndex of order) {
+    const point = corners[cornerIndex];
+    if (!point) continue;
+    const [x, y] = point;
+    vertices[offset++] = x - anchor[0];
+    vertices[offset++] = y - anchor[1];
+    vertices[offset++] = x - anchor[0];
+    vertices[offset++] = y - anchor[1];
+    vertices[offset++] = 0;
+    vertices[offset++] = 0;
+    vertices[offset++] = 0;
+    vertices[offset++] = 0;
+    vertices[offset++] = 0;
+    vertices[offset++] = 0;
+    vertices[offset++] = 0;
+    vertices[offset++] = x;
+    vertices[offset++] = y;
+  }
+}
 
 /** Convert normalized Mercator world coordinates to Mapbox's globe ECEF coordinate space. */
 function worldToGlobe(x: number, y: number): [number, number, number] {
@@ -824,6 +929,8 @@ function createShaderGrid(
   let visible = true;
   let gl: ShaderGl | undefined;
   let resources: ShaderResources | undefined;
+  let drapedTilesDirty = false;
+  const tileVertices = new Float32Array(6 * 13);
   const mercatorMatrixBuffer = new Float32Array(16);
   const globeMatrixBuffer = new Float32Array(16);
   const globeProductBuffer = new Float64Array(16);
@@ -831,6 +938,7 @@ function createShaderGrid(
     renderer: "webgl",
     update(next): void {
       validateStyle(next);
+      drapedTilesDirty = true;
       if (
         next.beforeId !== undefined ||
         next.minzoom !== undefined ||
@@ -858,12 +966,14 @@ function createShaderGrid(
     show(): void {
       if (!removed) {
         visible = true;
+        drapedTilesDirty = true;
         map.triggerRepaint?.();
       }
     },
     hide(): void {
       if (!removed) {
         visible = false;
+        drapedTilesDirty = true;
         map.triggerRepaint?.();
       }
     },
@@ -881,6 +991,7 @@ function createShaderGrid(
   const releaseResources = (): void => {
     if (gl && resources) {
       gl.deleteBuffer(resources.buffer);
+      gl.deleteBuffer(resources.tileBuffer);
       gl.deleteProgram(resources.program);
     }
     resources = undefined;
@@ -893,6 +1004,7 @@ function createShaderGrid(
   const handleContextRestored = (): void => {
     if (gl && !removed) {
       initialize(gl);
+      drapedTilesDirty = true;
       map.triggerRepaint?.();
     }
   };
@@ -903,6 +1015,7 @@ function createShaderGrid(
     id,
     type: "custom",
     renderingMode: "2d",
+    wrapTileId: true,
     slot: options.slot,
     onAdd(_map: unknown, context: ShaderGl): void {
       initialize(context);
@@ -987,6 +1100,8 @@ function createShaderGrid(
         context.vertexAttribPointer(resources.grid, 2, context.FLOAT, false, 52, 44);
         context.uniformMatrix4fv(resources.matrix, false, mercatorMatrix);
         context.uniformMatrix4fv(resources.globeMatrix, false, globeMatrix);
+        context.uniform2f(resources.anchor, anchor[0], anchor[1]);
+        context.uniform1f(resources.tileMode, 0);
         context.uniform1f(resources.transition, transition);
         context.uniform2f(resources.viewport, viewport[2], viewport[3]);
         context.uniform4f(
@@ -1004,6 +1119,8 @@ function createShaderGrid(
         context.uniform1f(resources.opacity, style.lineOpacity);
         context.uniform4f(resources.clippingPlane, ...localClippingPlane);
         context.uniform1f(resources.clippingActive, clippingPlane ? 1 : 0);
+        context.uniform2f(resources.gridOrigin, centerX, centerY);
+        context.uniform1i(resources.projectedGrid, projected ? 1 : 0);
         context.disable(context.DEPTH_TEST);
         context.depthMask(false);
         context.enable(context.BLEND);
@@ -1019,11 +1136,88 @@ function createShaderGrid(
         restoreGlState(context, state);
       }
     },
+    renderToTile(context: ShaderGl, tileId: DrapedTileId): void {
+      const zoom = map.getZoom?.();
+      if (
+        removed ||
+        !visible ||
+        !resources ||
+        (zoom !== undefined &&
+          ((layerSettings.minzoom !== undefined && zoom < layerSettings.minzoom) ||
+            (layerSettings.maxzoom !== undefined && zoom >= layerSettings.maxzoom)))
+      ) {
+        return;
+      }
+      const viewport = context.getParameter(context.VIEWPORT) as ArrayLike<number> | null;
+      if (!viewport || viewport.length < 4 || viewport[2] <= 0 || viewport[3] <= 0) {
+        return;
+      }
+      fillDrapedTileVertices(tileVertices, tileId, anchor);
+      const attributes = [
+        resources.position,
+        resources.other,
+        resources.side,
+        resources.globePosition,
+        resources.globeOther,
+        resources.grid,
+      ];
+      const state = captureGlState(context, attributes);
+      try {
+        context.useProgram(resources.program);
+        context.bindBuffer(context.ARRAY_BUFFER, resources.tileBuffer);
+        context.bufferData(context.ARRAY_BUFFER, tileVertices, context.STATIC_DRAW);
+        context.enableVertexAttribArray(resources.position);
+        context.vertexAttribPointer(resources.position, 2, context.FLOAT, false, 52, 0);
+        context.enableVertexAttribArray(resources.other);
+        context.vertexAttribPointer(resources.other, 2, context.FLOAT, false, 52, 8);
+        context.enableVertexAttribArray(resources.side);
+        context.vertexAttribPointer(resources.side, 1, context.FLOAT, false, 52, 16);
+        context.enableVertexAttribArray(resources.globePosition);
+        context.vertexAttribPointer(resources.globePosition, 3, context.FLOAT, false, 52, 20);
+        context.enableVertexAttribArray(resources.globeOther);
+        context.vertexAttribPointer(resources.globeOther, 3, context.FLOAT, false, 52, 32);
+        context.enableVertexAttribArray(resources.grid);
+        context.vertexAttribPointer(resources.grid, 2, context.FLOAT, false, 52, 44);
+        context.uniform2f(resources.anchor, anchor[0], anchor[1]);
+        context.uniform3f(resources.tile, tileId.x, tileId.y, 2 ** tileId.z);
+        context.uniform1f(resources.tileMode, 1);
+        context.uniform1f(resources.transition, 1);
+        context.uniform2f(resources.viewport, viewport[2], viewport[3]);
+        context.uniform4f(resources.bbox, ...localBounds);
+        context.uniform2f(resources.steps, steps[0], steps[1]);
+        context.uniform2f(resources.origin, localOrigin[0], localOrigin[1]);
+        context.uniform1i(resources.edgeBorders, edgeBorders ? 1 : 0);
+        context.uniform4f(resources.color, color[0], color[1], color[2], color[3]);
+        context.uniform1f(resources.width, style.lineWidth * (map.getPixelRatio?.() ?? 1));
+        context.uniform1f(resources.opacity, style.lineOpacity);
+        context.uniform2f(resources.gridOrigin, centerX, centerY);
+        context.uniform1i(resources.projectedGrid, projected ? 1 : 0);
+        context.uniform4f(resources.clippingPlane, 0, 0, 1, 0);
+        context.uniform1f(resources.clippingActive, 0);
+        context.enable(context.BLEND);
+        context.blendEquationSeparate(context.FUNC_ADD, context.FUNC_ADD);
+        context.blendFuncSeparate(
+          context.SRC_ALPHA,
+          context.ONE_MINUS_SRC_ALPHA,
+          context.ONE,
+          context.ONE_MINUS_SRC_ALPHA,
+        );
+        context.drawArrays(context.TRIANGLES, 0, 6);
+      } finally {
+        restoreGlState(context, state);
+      }
+    },
+    shouldRerenderTiles(): boolean {
+      const dirty = drapedTilesDirty;
+      drapedTilesDirty = false;
+      return dirty;
+    },
     onRemove(_map: unknown, context: ShaderGl): void {
       removed = true;
       map.off("webglcontextlost", handleContextLost);
       map.off("webglcontextrestored", handleContextRestored);
       context.deleteBuffer(resources?.buffer ?? null);
+      context.deleteBuffer(resources?.tileBuffer ?? null);
       context.deleteProgram(resources?.program ?? null);
       resources = undefined;
       gl = undefined;
@@ -1128,6 +1322,9 @@ attribute vec3 a_globe_pos;
 attribute vec3 a_globe_other;
 uniform mat4 u_matrix;
 uniform mat4 u_globe_matrix;
+uniform vec3 u_tile;
+uniform vec2 u_anchor;
+uniform float u_tile_mode;
 uniform vec2 u_viewport;
 uniform float u_line_width;
 uniform float u_transition;
@@ -1143,6 +1340,12 @@ void main() {
     u_matrix * vec4(a_other, 0.0, 1.0),
     u_transition
   );
+  if (u_tile_mode > 0.5) {
+    vec2 tilePosition = (a_pos + u_anchor) * u_tile.z - u_tile.xy;
+    vec2 tileOther = (a_other + u_anchor) * u_tile.z - u_tile.xy;
+    position = vec4(tilePosition.x * 2.0 - 1.0, 1.0 - tilePosition.y * 2.0, 0.0, 1.0);
+    other = vec4(tileOther.x * 2.0 - 1.0, 1.0 - tileOther.y * 2.0, 0.0, 1.0);
+  }
   vec2 direction = (other.xy / max(other.w, 0.000001) - position.xy / max(position.w, 0.000001)) * u_viewport;
   float magnitude = max(length(direction), 0.000001);
   vec2 normal = vec2(-direction.y, direction.x) / magnitude;
@@ -1814,6 +2017,7 @@ function buildTileSnappedMesh(
 interface ProjectedShaderResources {
   program: object;
   buffer: object;
+  tileBuffer: object;
   position: number;
   other: number;
   side: number;
@@ -1821,6 +2025,9 @@ interface ProjectedShaderResources {
   globeOther: number;
   matrix: object;
   globeMatrix: object;
+  tile: object;
+  anchor: object;
+  tileMode: object;
   transition: object;
   viewport: object;
   clippingPlane: object;
@@ -1845,6 +2052,9 @@ in vec3 a_globe_pos;
 in vec3 a_globe_other;
 uniform mat4 u_matrix;
 uniform mat4 u_globe_matrix;
+uniform vec3 u_tile;
+uniform vec2 u_anchor;
+uniform float u_tile_mode;
 uniform vec2 u_viewport;
 uniform float u_line_width;
 uniform float u_transition;
@@ -1860,6 +2070,12 @@ void main() {
     u_matrix * vec4(a_other, 0.0, 1.0),
     u_transition
   );
+  if (u_tile_mode > 0.5) {
+    vec2 tilePosition = (a_pos + u_anchor) * u_tile.z - u_tile.xy;
+    vec2 tileOther = (a_other + u_anchor) * u_tile.z - u_tile.xy;
+    position = vec4(tilePosition.x * 2.0 - 1.0, 1.0 - tilePosition.y * 2.0, 0.0, 1.0);
+    other = vec4(tileOther.x * 2.0 - 1.0, 1.0 - tileOther.y * 2.0, 0.0, 1.0);
+  }
   vec2 direction = (other.xy / max(other.w, 0.000001) - position.xy / max(position.w, 0.000001)) * u_viewport;
   float magnitude = max(length(direction), 0.000001);
   vec2 normal = vec2(-direction.y, direction.x) / magnitude;
@@ -1912,6 +2128,9 @@ void main() {
     const globeOther = gl.getAttribLocation(program, "a_globe_other");
     const matrix = gl.getUniformLocation(program, "u_matrix");
     const globeMatrix = gl.getUniformLocation(program, "u_globe_matrix");
+    const tile = gl.getUniformLocation(program, "u_tile");
+    const anchor = gl.getUniformLocation(program, "u_anchor");
+    const tileMode = gl.getUniformLocation(program, "u_tile_mode");
     const transition = gl.getUniformLocation(program, "u_transition");
     const viewport = gl.getUniformLocation(program, "u_viewport");
     const clippingPlane = gl.getUniformLocation(program, "u_globe_clipping_plane");
@@ -1927,6 +2146,9 @@ void main() {
       globeOther < 0 ||
       !matrix ||
       !globeMatrix ||
+      !tile ||
+      !anchor ||
+      !tileMode ||
       !transition ||
       !viewport ||
       !clippingPlane ||
@@ -1943,9 +2165,15 @@ void main() {
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+    const tileBuffer = gl.createBuffer();
+    if (!tileBuffer) {
+      gl.deleteBuffer(buffer);
+      throw new GridError("WebGL could not allocate a projected-grid tile buffer");
+    }
     return {
       program,
       buffer,
+      tileBuffer,
       position,
       other,
       side,
@@ -1953,6 +2181,9 @@ void main() {
       globeOther,
       matrix,
       globeMatrix,
+      tile,
+      anchor,
+      tileMode,
       transition,
       viewport,
       clippingPlane,
@@ -2010,15 +2241,18 @@ function createProjectedGeometryGrid(
   let visible = true;
   let gl: ShaderGl | undefined;
   let resources: ProjectedShaderResources | undefined;
+  const drapedMeshCache = new Map<string, Float32Array>();
   const mercatorMatrixBuffer = new Float32Array(16);
   const globeMatrixBuffer = new Float32Array(16);
   const globeProductBuffer = new Float64Array(16);
   let mesh: ProjectedGridMesh = { vertices, anchor, globeAnchor };
+  let drapedTilesDirty = false;
   let refreshInProgress = false;
   let refreshQueued = false;
   const releaseResources = (): void => {
     if (gl && resources) {
       gl.deleteBuffer(resources.buffer);
+      gl.deleteBuffer(resources.tileBuffer);
       gl.deleteProgram(resources.program);
     }
     resources = undefined;
@@ -2037,6 +2271,8 @@ function createProjectedGeometryGrid(
       return;
     }
     mesh = nextMesh;
+    drapedMeshCache.clear();
+    drapedTilesDirty = true;
     if (gl && resources) {
       const previousBuffer = gl.getParameter(gl.ARRAY_BUFFER_BINDING) as object | null;
       gl.bindBuffer(gl.ARRAY_BUFFER, resources.buffer);
@@ -2044,6 +2280,63 @@ function createProjectedGeometryGrid(
       gl.bindBuffer(gl.ARRAY_BUFFER, previousBuffer);
     }
     map.triggerRepaint?.();
+  };
+  const verticesForTile = (tile: DrapedTileId, padding: number): Float32Array => {
+    const key = `${tile.z}/${tile.x}/${tile.y}`;
+    const cached = drapedMeshCache.get(key);
+    if (cached) {
+      drapedMeshCache.delete(key);
+      drapedMeshCache.set(key, cached);
+      return cached;
+    }
+    const scale = 2 ** tile.z;
+    const west = tile.x / scale - padding;
+    const east = (tile.x + 1) / scale + padding;
+    const north = tile.y / scale - padding;
+    const south = (tile.y + 1) / scale + padding;
+    const chunks: Float32Array[] = [];
+    let length = 0;
+    for (let offset = 0; offset < mesh.vertices.length; offset += 6 * 11) {
+      const localStartX = mesh.vertices[offset];
+      const localStartY = mesh.vertices[offset + 1];
+      const localEndX = mesh.vertices[offset + 2];
+      const localEndY = mesh.vertices[offset + 3];
+      if (
+        localStartX === undefined ||
+        localStartY === undefined ||
+        localEndX === undefined ||
+        localEndY === undefined
+      ) {
+        continue;
+      }
+      const startX = localStartX + mesh.anchor[0];
+      const startY = localStartY + mesh.anchor[1];
+      const endX = localEndX + mesh.anchor[0];
+      const endY = localEndY + mesh.anchor[1];
+      if (
+        Math.min(startX, endX) <= east &&
+        Math.max(startX, endX) >= west &&
+        Math.min(startY, endY) <= south &&
+        Math.max(startY, endY) >= north
+      ) {
+        const chunk = mesh.vertices.subarray(offset, offset + 6 * 11);
+        chunks.push(chunk);
+        length += chunk.length;
+      }
+    }
+    const vertices = new Float32Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+      vertices.set(chunk, offset);
+      offset += chunk.length;
+    }
+    drapedMeshCache.set(key, vertices);
+    while (drapedMeshCache.size > 64) {
+      const oldest = drapedMeshCache.keys().next().value;
+      if (oldest === undefined) break;
+      drapedMeshCache.delete(oldest);
+    }
+    return vertices;
   };
   const handleMoveEnd = (): void => {
     if (!refreshMesh || removed) {
@@ -2079,6 +2372,7 @@ function createProjectedGeometryGrid(
   const handleContextRestored = (): void => {
     if (gl && !removed) {
       initialize(gl);
+      drapedTilesDirty = true;
       map.triggerRepaint?.();
     }
   };
@@ -2086,6 +2380,10 @@ function createProjectedGeometryGrid(
     renderer: "webgl",
     update(next): void {
       validateStyle(next);
+      drapedTilesDirty = true;
+      if (next.lineWidth !== undefined) {
+        drapedMeshCache.clear();
+      }
       if (
         next.beforeId !== undefined ||
         next.minzoom !== undefined ||
@@ -2109,12 +2407,14 @@ function createProjectedGeometryGrid(
     show(): void {
       if (!removed) {
         visible = true;
+        drapedTilesDirty = true;
         map.triggerRepaint?.();
       }
     },
     hide(): void {
       if (!removed) {
         visible = false;
+        drapedTilesDirty = true;
         map.triggerRepaint?.();
       }
     },
@@ -2134,6 +2434,7 @@ function createProjectedGeometryGrid(
     id,
     type: "custom",
     renderingMode: "2d",
+    wrapTileId: true,
     slot: options.slot,
     onAdd(_map: unknown, context: ShaderGl): void {
       initialize(context);
@@ -2216,6 +2517,8 @@ function createProjectedGeometryGrid(
         context.vertexAttribPointer(resources.globeOther, 3, context.FLOAT, false, 44, 32);
         context.uniformMatrix4fv(resources.matrix, false, mercatorMatrix);
         context.uniformMatrix4fv(resources.globeMatrix, false, globeMatrix);
+        context.uniform2f(resources.anchor, mesh.anchor[0], mesh.anchor[1]);
+        context.uniform1f(resources.tileMode, 0);
         context.uniform1f(resources.transition, transition);
         context.uniform2f(resources.viewport, viewport[2], viewport[3]);
         context.uniform4f(resources.clippingPlane, ...localClippingPlane);
@@ -2238,6 +2541,81 @@ function createProjectedGeometryGrid(
         restoreGlState(context, state);
       }
     },
+    renderToTile(context: ShaderGl, tileId: DrapedTileId): void {
+      const zoom = map.getZoom?.();
+      if (
+        removed ||
+        !visible ||
+        !resources ||
+        mesh.vertices.length === 0 ||
+        (options.minBuildZoom !== undefined && zoom !== undefined && zoom < options.minBuildZoom) ||
+        (zoom !== undefined &&
+          ((layerSettings.minzoom !== undefined && zoom < layerSettings.minzoom) ||
+            (layerSettings.maxzoom !== undefined && zoom >= layerSettings.maxzoom)))
+      ) {
+        return;
+      }
+      const viewport = context.getParameter(context.VIEWPORT) as ArrayLike<number> | null;
+      if (!viewport || viewport.length < 4 || viewport[2] <= 0 || viewport[3] <= 0) {
+        return;
+      }
+      const tileVertices = verticesForTile(
+        tileId,
+        (2 * Math.max(1, style.lineWidth * (map.getPixelRatio?.() ?? 1))) /
+          (2 ** tileId.z * viewport[2]),
+      );
+      if (tileVertices.length === 0) {
+        return;
+      }
+      const state = captureGlState(context, [
+        resources.position,
+        resources.other,
+        resources.side,
+        resources.globePosition,
+        resources.globeOther,
+      ]);
+      try {
+        context.useProgram(resources.program);
+        context.bindBuffer(context.ARRAY_BUFFER, resources.tileBuffer);
+        context.bufferData(context.ARRAY_BUFFER, tileVertices, context.STATIC_DRAW);
+        context.enableVertexAttribArray(resources.position);
+        context.vertexAttribPointer(resources.position, 2, context.FLOAT, false, 44, 0);
+        context.enableVertexAttribArray(resources.other);
+        context.vertexAttribPointer(resources.other, 2, context.FLOAT, false, 44, 8);
+        context.enableVertexAttribArray(resources.side);
+        context.vertexAttribPointer(resources.side, 1, context.FLOAT, false, 44, 16);
+        context.enableVertexAttribArray(resources.globePosition);
+        context.vertexAttribPointer(resources.globePosition, 3, context.FLOAT, false, 44, 20);
+        context.enableVertexAttribArray(resources.globeOther);
+        context.vertexAttribPointer(resources.globeOther, 3, context.FLOAT, false, 44, 32);
+        context.uniform2f(resources.anchor, mesh.anchor[0], mesh.anchor[1]);
+        context.uniform3f(resources.tile, tileId.x, tileId.y, 2 ** tileId.z);
+        context.uniform1f(resources.tileMode, 1);
+        context.uniform1f(resources.transition, 1);
+        context.uniform2f(resources.viewport, viewport[2], viewport[3]);
+        context.uniform4f(resources.clippingPlane, 0, 0, 1, 0);
+        context.uniform1f(resources.clippingActive, 0);
+        context.uniform4f(resources.color, color[0], color[1], color[2], color[3]);
+        context.uniform1f(resources.width, style.lineWidth * (map.getPixelRatio?.() ?? 1));
+        context.uniform1f(resources.opacity, style.lineOpacity);
+        context.enable(context.BLEND);
+        context.blendEquationSeparate(context.FUNC_ADD, context.FUNC_ADD);
+        context.blendFuncSeparate(
+          context.SRC_ALPHA,
+          context.ONE_MINUS_SRC_ALPHA,
+          context.ONE,
+          context.ONE_MINUS_SRC_ALPHA,
+        );
+        context.drawArrays(context.TRIANGLES, 0, tileVertices.length / 11);
+      } finally {
+        restoreGlState(context, state);
+      }
+    },
+    shouldRerenderTiles(): boolean {
+      const dirty = drapedTilesDirty;
+      drapedTilesDirty = false;
+      return dirty;
+    },
     onRemove(_map: unknown, context: ShaderGl): void {
       removed = true;
       cancelRefresh?.();
@@ -2246,6 +2624,7 @@ function createProjectedGeometryGrid(
       map.off("webglcontextlost", handleContextLost);
       map.off("webglcontextrestored", handleContextRestored);
       context.deleteBuffer(resources?.buffer ?? null);
+      context.deleteBuffer(resources?.tileBuffer ?? null);
       context.deleteProgram(resources?.program ?? null);
       resources = undefined;
       gl = undefined;

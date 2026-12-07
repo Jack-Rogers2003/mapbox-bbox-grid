@@ -228,6 +228,10 @@ fragment-shader lattice. Other projected CRSs are transformed with Proj4 and ren
 screen-space WebGL line meshes. WebGL paths use coordinates relative to CPU-computed reference
 points to reduce float precision loss at fine resolutions.
 
+When Mapbox GL JS provides the custom-layer `renderToTile` hook, shader grids use compact tile-local
+WebGL draws so Mapbox can drape them over active terrain. Older Mapbox GL JS and MapLibre versions
+continue using the regular custom-layer render path.
+
 Unsupported-projection fallback uses viewport generation by default, updates on map movement, and
 logs a warning; set `viewport: false` to request full-grid GeoJSON generation. The returned handle's
 `renderer` property identifies `"webgl"` or `"geojson"`. Set `fallback: "error"` to reject projection
