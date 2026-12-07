@@ -336,6 +336,7 @@ function createFakeWebGLContext() {
   const shaderSources: string[] = [];
   const bufferUploads: number[][] = [];
   const uniform2Values = new Map<string, [number, number]>();
+  const uniform3Values = new Map<string, [number, number, number]>();
   const uniform1Values = new Map<string, number>();
   const uniform4Values = new Map<string, [number, number, number, number]>();
   const matrixUploads: number[][] = [];
@@ -437,6 +438,9 @@ function createFakeWebGLContext() {
     uniform2f(location: { name: string }, x: number, y: number) {
       uniform2Values.set(location.name, [x, y]);
     },
+    uniform3f(location: { name: string }, x: number, y: number, z: number) {
+      uniform3Values.set(location.name, [x, y, z]);
+    },
     uniform1i() {},
     uniform1f(location: { name: string }, value: number) {
       uniform1Values.set(location.name, value);
@@ -453,6 +457,7 @@ function createFakeWebGLContext() {
     shaderSources,
     bufferUploads,
     uniform2Values,
+    uniform3Values,
     uniform1Values,
     uniform4Values,
     matrixUploads,
@@ -850,6 +855,8 @@ test("shader bbox grid renders with a custom WebGL layer", () => {
     renderingMode: string;
     onAdd(map: unknown, gl: unknown): void;
     render(gl: unknown, matrix: number[]): void;
+    renderToTile(gl: unknown, tile: { z: number; x: number; y: number }): void;
+    shouldRerenderTiles(): boolean;
     onRemove(map: unknown, gl: unknown): void;
   };
   assert.equal(layer.type, "custom");
@@ -862,8 +869,15 @@ test("shader bbox grid renders with a custom WebGL layer", () => {
   assert.equal(webgl.drawCalls(), 1);
   assert.equal(webgl.bufferUploads[0].length % 13, 0);
   assert.ok(webgl.bufferUploads[0].every(Number.isFinite));
+  layer.renderToTile(webgl.context, { z: 2, x: 1, y: 2 });
+  assert.deepEqual(webgl.uniform3Values.get("u_tile"), [1, 2, 4]);
+  assert.equal(webgl.drawVertexCounts()[1], 6);
+  assert.equal(webgl.bufferUploads[2].length, 6 * 13);
+  assert.equal(layer.shouldRerenderTiles(), false);
   assert.equal(fake.contextRestoredListeners.size, 1);
   handle.update({ lineColor: "#f00", lineWidth: 2 });
+  assert.equal(layer.shouldRerenderTiles(), true);
+  assert.equal(layer.shouldRerenderTiles(), false);
   layer.render(webgl.context, new Array(16).fill(0));
   assert.deepEqual(webgl.uniform4Values.get("u_color"), [1, 0, 0, 1]);
   assert.ok(fake.log.includes("triggerRepaint"));
@@ -905,6 +919,31 @@ test("shader projected grids keep fine-resolution alignment relative to the boun
   assert.ok(Math.abs(webgl.matrixUploads[0][13] - (0.5 - 150_000 / 40_075_016.685_578_49)) < 1e-6);
   assert.equal(webgl.bufferUploads[0].length % 13, 0);
   assert.ok(webgl.bufferUploads[0].every(Number.isFinite));
+  handle.remove();
+});
+
+test("projected WebGL line meshes render in Mapbox's draped tile coordinates", () => {
+  const fake = createFakeMap({ projection: "mercator" });
+  const handle = addShaderProjectedGrid(fake.map, [-100_000, -100_000, 100_000, 100_000], {
+    crs: "EPSG:3857",
+    resolution: 50_000,
+    maxLines: 100,
+  });
+  const rawLayer = fake.layers.get("bboxgrid");
+  assert.ok(rawLayer);
+  if (!rawLayer) throw new Error("custom shader layer missing");
+  const layer = rawLayer as unknown as {
+    onAdd(map: unknown, gl: unknown): void;
+    renderToTile(gl: unknown, tile: { z: number; x: number; y: number }): void;
+  };
+  const webgl = createFakeWebGLContext();
+  layer.onAdd(fake.map, webgl.context);
+  layer.renderToTile(webgl.context, { z: 2, x: 0, y: 0 });
+  assert.equal(webgl.drawCalls(), 0);
+  layer.renderToTile(webgl.context, { z: 0, x: 0, y: 0 });
+  assert.equal(webgl.drawCalls(), 1);
+  assert.deepEqual(webgl.uniform3Values.get("u_tile"), [0, 0, 1]);
+  assert.equal(webgl.drawVertexCounts()[0], webgl.bufferUploads[0].length / 11);
   handle.remove();
 });
 
