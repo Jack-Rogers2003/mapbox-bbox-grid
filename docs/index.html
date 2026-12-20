@@ -1,0 +1,152 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>mapbox-bbox-grid demo</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.6.2/dist/maplibre-gl.css" />
+    <script src="https://unpkg.com/maplibre-gl@5.6.2/dist/maplibre-gl.js"></script>
+    <style>
+      html, body, #map { height: 100%; margin: 0; }
+      #panel {
+        position: absolute; z-index: 1; top: 12px; left: 12px;
+        padding: 12px; border-radius: 6px; background: white; color: #222;
+        font: 14px/1.4 sans-serif; width: 240px;
+      }
+      #panel label { display: block; margin-top: 6px; }
+      #panel input, #panel select { width: 100%; box-sizing: border-box; }
+      #panel button { margin-top: 10px; width: 100%; }
+      #msg { margin-top: 8px; color: #b00020; }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+    <div id="panel">
+      <strong>mapbox-bbox-grid</strong>
+      <button id="drawbox">Draw box on map</button>
+      <label>West <input id="west" type="number" step="any" value="-2.7" /></label>
+      <label>South <input id="south" type="number" step="any" value="51.4" /></label>
+      <label>East <input id="east" type="number" step="any" value="-2.5" /></label>
+      <label>North <input id="north" type="number" step="any" value="51.5" /></label>
+      <label>Resolution <input id="res" type="number" step="any" min="0" value="1" /></label>
+      <label>Units
+        <select id="units">
+          <option value="kilometres">kilometres</option>
+          <option value="metres">metres</option>
+          <option value="degrees">degrees</option>
+        </select>
+      </label>
+      <button id="draw">Draw grid</button>
+      <div id="msg"></div>
+    </div>
+
+    <script type="module">
+      import { createGrid } from "https://esm.sh/@jack_rogers/mapbox-bbox-grid";
+
+      const $ = (id) => document.getElementById(id);
+      const msg = $("msg");
+
+      const map = new maplibregl.Map({
+        container: "map",
+        style: "https://tiles.openfreemap.org/styles/liberty",
+        center: [-2.6, 51.45],
+        zoom: 10,
+      });
+
+      function draw(fit = true) {
+        msg.textContent = "";
+        try {
+          const bbox = ["west", "south", "east", "north"].map((id) => Number($(id).value));
+          const resolution = Number($("res").value);
+          if (bbox.some(Number.isNaN) || !(resolution > 0)) {
+            throw new Error("Enter valid numbers and a resolution above 0.");
+          }
+
+          const grid = createGrid(bbox, { resolution, units: $("units").value });
+          if (grid.features.length > 5000) {
+            throw new Error("Too many grid lines. Use a coarser resolution.");
+          }
+
+          if (map.getSource("grid")) {
+            map.getSource("grid").setData(grid);
+          } else {
+            map.addSource("grid", { type: "geojson", data: grid });
+            map.addLayer({
+              id: "grid", type: "line", source: "grid",
+              paint: { "line-color": "#0077ff", "line-width": 1 },
+            });
+          }
+          if (fit) {
+            map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], { padding: 40 });
+          }
+        } catch (e) {
+          msg.textContent = e.message;
+        }
+      }
+
+      function boxFeature(a, b) {
+        const [x1, x2] = [a.lng, b.lng].sort((m, n) => m - n);
+        const [y1, y2] = [a.lat, b.lat].sort((m, n) => m - n);
+        return {
+          type: "Feature",
+          geometry: {
+            type: "Polygon",
+            coordinates: [[[x1, y1], [x2, y1], [x2, y2], [x1, y2], [x1, y1]]],
+          },
+        };
+      }
+
+      function startDrawing() {
+        msg.textContent = "Click and drag on the map to draw a box.";
+        map.dragPan.disable();
+        map.getCanvas().style.cursor = "crosshair";
+        let start = null;
+
+        const onMove = (e) => {
+          if (start) map.getSource("box").setData(boxFeature(start, e.lngLat));
+        };
+
+        const onUp = (e) => {
+          map.off("mousemove", onMove);
+          const end = e.lngLat;
+          if (map.getLayer("box-line")) map.removeLayer("box-line");
+          if (map.getLayer("box-fill")) map.removeLayer("box-fill");
+          if (map.getSource("box")) map.removeSource("box");
+          map.dragPan.enable();
+          map.getCanvas().style.cursor = "";
+
+          const [x1, x2] = [start.lng, end.lng].sort((m, n) => m - n);
+          const [y1, y2] = [start.lat, end.lat].sort((m, n) => m - n);
+          if (x1 === x2 || y1 === y2) {
+            msg.textContent = "Box too small. Try again.";
+            return;
+          }
+          $("west").value = x1.toFixed(5);
+          $("south").value = y1.toFixed(5);
+          $("east").value = x2.toFixed(5);
+          $("north").value = y2.toFixed(5);
+          draw(false);
+        };
+
+        map.once("mousedown", (e) => {
+          start = e.lngLat;
+          map.addSource("box", { type: "geojson", data: boxFeature(start, start) });
+          map.addLayer({
+            id: "box-fill", type: "fill", source: "box",
+            paint: { "fill-color": "#0077ff", "fill-opacity": 0.1 },
+          });
+          map.addLayer({
+            id: "box-line", type: "line", source: "box",
+            paint: { "line-color": "#0077ff", "line-width": 2 },
+          });
+          map.on("mousemove", onMove);
+          map.once("mouseup", onUp);
+        });
+      }
+
+      $("draw").addEventListener("click", () => draw(true));
+      $("drawbox").addEventListener("click", startDrawing);
+      map.on("load", () => draw(true));
+    </script>
+  </body>
+</html>
