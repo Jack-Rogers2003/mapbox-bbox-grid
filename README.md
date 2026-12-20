@@ -2,6 +2,8 @@
 
 Give it a bounding box and a resolution; it builds GeoJSON line grids and draws them on a **Mapbox GL JS** map. TypeScript, ESM + CommonJS. `proj4` is a runtime dependency for projected grids; Mapbox GL JS is an optional peer dependency.
 
+Live Demo: https://jack-rogers2003.github.io/mapbox-bbox-grid/
+
 <img width="2560" height="1328" alt="image" src="https://github.com/user-attachments/assets/410cfc09-dc0d-4b48-bae7-61fb18498b72" />
 
 
